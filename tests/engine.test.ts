@@ -1717,19 +1717,18 @@ describe("11. Multi-Stop I/O Zoom+Pan & Live Post-Apply Zoomed Pan (Stay Zoomed)
     expect(JSON.parse(raw2)).toEqual({ ok: true, inPoint: "-400000", outPoint: "-400000" });
   });
 
-  it("relocates Premiere Anchor Point with zero frame shift on static clips and protects already-keyframed clips", () => {
+  it("relocates Premiere Anchor Point with zero frame shift on BOTH static and keyframed clips and canonicalizes cleanly on next zoom", () => {
     const jsxSrc = fs.readFileSync(path.resolve(__dirname, "..", "cep", "jsx", "hostscript.jsx"), "utf8");
     let posVal = [0.54, 0.48];
     let ancVal = [0.5, 0.5];
     let scVal = 120;
-    let isTv = false;
+    let posTv = false;
+    let scTv = false;
+    let ancTv = false;
 
-    const mkProp = (name: string, getter: () => any, setter: (v: any) => void) => ({
-      displayName: name,
-      isTimeVarying: () => isTv,
-      getValue: getter,
-      setValue: (v: any) => setter(v),
-    });
+    const keyTimes = [{ seconds: 1.0 }, { seconds: 2.0 }];
+    const posAtKey: Record<number, number[]> = { 1.0: [0.5, 0.5], 2.0: [0.275, 0.725] };
+    const scAtKey: Record<number, number> = { 1.0: 100, 2.0: 145 };
 
     const mockSeq = {
       sequenceID: "seq-anc-test",
@@ -1748,12 +1747,31 @@ describe("11. Multi-Stop I/O Zoom+Pan & Live Post-Apply Zoomed Pan (Stay Zoomed)
                   matchName: "AE.ADBE Motion",
                   properties: {
                     numItems: 6,
-                    0: mkProp("Position", () => posVal, (v) => { posVal = v; }),
-                    1: mkProp("Scale", () => scVal, (v) => { scVal = v; }),
-                    2: mkProp("Scale Width", () => 100, () => {}),
-                    3: mkProp("Uniform Scale", () => true, () => {}),
-                    4: mkProp("Rotation", () => 0, () => {}),
-                    5: mkProp("Anchor Point", () => ancVal, (v) => { ancVal = v; }),
+                    0: {
+                      displayName: "Position",
+                      isTimeVarying: () => posTv,
+                      getValue: () => posVal,
+                      setValue: (v: number[]) => { posVal = v; },
+                      getKeys: () => keyTimes,
+                      getValueAtKey: (t: { seconds: number }) => posAtKey[t.seconds],
+                      setValueAtKey: (t: { seconds: number }, v: number[]) => { posAtKey[t.seconds] = v; },
+                    },
+                    1: {
+                      displayName: "Scale",
+                      isTimeVarying: () => scTv,
+                      getValue: () => scVal,
+                      setValue: (v: number) => { scVal = v; },
+                      getValueAtTime: (t: { seconds: number }) => scAtKey[t.seconds] ?? scVal,
+                    },
+                    2: { displayName: "Scale Width", isTimeVarying: () => false, getValue: () => 100 },
+                    3: { displayName: "Uniform Scale", isTimeVarying: () => false, getValue: () => true },
+                    4: { displayName: "Rotation", isTimeVarying: () => false, getValue: () => 0 },
+                    5: {
+                      displayName: "Anchor Point",
+                      isTimeVarying: () => ancTv,
+                      getValue: () => ancVal,
+                      setValue: (v: number[]) => { ancVal = v; },
+                    },
                   },
                 },
               },
@@ -1774,22 +1792,110 @@ describe("11. Multi-Stop I/O Zoom+Pan & Live Post-Apply Zoomed Pan (Stay Zoomed)
     };
     vm.runInNewContext(jsxSrc, sandbox);
 
-    // Move Anchor Point to screen viewport (0.88, 0.12) on a 120% pre-zoomed clip
+    // 1. Static 120% pre-zoomed clip -> zero frame shift!
     const res1 = JSON.parse(sandbox.$._Kahamatic.setClipAnchorPoint(0.88, 0.12, "seq-anc-test"));
     expect(res1.ok).toBe(true);
     expect(res1.synced).toBe(true);
-    // Anchor now sits visually at screen (0.88, 0.12) AND visual clip center stays locked at (0.54, 0.48)!
     expect(posVal[0]).toBeCloseTo(0.88, 4);
     expect(posVal[1]).toBeCloseTo(0.12, 4);
     expect(posVal[0] + 1.2 * (0.5 - ancVal[0])).toBeCloseTo(0.54, 4);
     expect(posVal[1] + 1.2 * (0.5 - ancVal[1])).toBeCloseTo(0.48, 4);
 
-    // When clip is already keyframed, setClipAnchorPoint must NOT overwrite existing keyframes
-    isTv = true;
-    const prevPos = [...posVal];
-    const res2 = JSON.parse(sandbox.$._Kahamatic.setClipAnchorPoint(0.2, 0.8, "seq-anc-test"));
-    expect(res2).toEqual({ ok: true, synced: false, reason: "keyframed" });
-    expect(posVal).toEqual(prevPos);
+    // 2. Keyframed clip (posTv=true, scTv=true, ancTv=false) -> shifts ALL Position keyframes by s_k*dAnc!
+    ancVal = [0.5, 0.5];
+    posTv = true;
+    scTv = true;
+    const res2 = JSON.parse(sandbox.$._Kahamatic.setClipAnchorPoint(0.88, 0.88, "seq-anc-test"));
+    expect(res2.ok).toBe(true);
+    expect(res2.synced).toBe(true);
+    expect(ancVal[0]).toBeCloseTo(0.88, 4);
+    expect(ancVal[1]).toBeCloseTo(0.88, 4);
+    // At t=1.0s (100%): screen center stays locked at (0.5, 0.5)
+    expect(posAtKey[1.0][0] + 1.0 * (0.5 - ancVal[0])).toBeCloseTo(0.5, 4);
+    expect(posAtKey[1.0][1] + 1.0 * (0.5 - ancVal[1])).toBeCloseTo(0.5, 4);
+    // At t=2.0s (145% zoomed): screen center stays locked at (0.275, 0.725)!
+    expect(posAtKey[2.0][0] + 1.45 * (0.5 - ancVal[0])).toBeCloseTo(0.275, 4);
+    expect(posAtKey[2.0][1] + 1.45 * (0.5 - ancVal[1])).toBeCloseTo(0.725, 4);
+
+    // 3. Round-trip with injectCameraMoves: shifted existing Position keyframes canonicalize back cleanly!
+    const doc = readFixtureDoc();
+    const { videoTrackGroup } = doc.findSequenceGroups(SEQ_UID);
+    const v1Track = doc.getVideoTracks(videoTrackGroup)[0].trackEl;
+    const clip0Iv = doc.getTrackItemIntervals(v1Track)[0];
+    const ch = doc.oid.get(clip0Iv.itemEl.getElementsByTagName("Components")[0]?.getAttribute("ObjectRef") || "")!;
+    const mot = Array.from(ch.getElementsByTagName("Component"))
+      .map((c) => doc.oid.get(c.getAttribute("ObjectRef") || ""))
+      .find((c) => c && c.getElementsByTagName("MatchName")[0]?.textContent?.trim() === "AE.ADBE Motion")!;
+    const pRefs = Array.from(mot.getElementsByTagName("Param"));
+    const pPos = doc.oid.get(pRefs[0].getAttribute("ObjectRef") || "")!;
+    const pScale = doc.oid.get(pRefs[1].getAttribute("ObjectRef") || "")!;
+    const pAnchor = doc.oid.get(pRefs[5].getAttribute("ObjectRef") || "")!;
+    doc.setParamStatic(pPos, "-91445760000000000,0.5:0.5,0,0,0,0,0,0,5,4,0,0,0,0");
+    doc.setParamStatic(pAnchor, "-91445760000000000,0.5:0.5,0,0,0,0,0,0,5,4,0,0,0,0");
+    doc.setParamStatic(pScale, "-91445760000000000,100.,0,0,0,0,0,0");
+
+    // Apply Zoom #1 (0.5s..2.5s, Top-Right 145%)
+    const z1 = buildManualIoMoves({
+      ctx: {
+        v1Clips: [mkClip0(6.7)],
+        inSec: 0.5,
+        outSec: 2.5,
+        fps: 30,
+        fpsExact: 30,
+        frameTicks: FRAME_TICKS_30.toString(),
+        v1Transitions: [],
+      },
+      targetNormX: 0.88,
+      targetNormY: 0.12,
+      zoomScalePct: 145,
+      transitionSec: 0.3,
+      usePremiereAnchor: false,
+    });
+    injectCameraMoves(doc, { sequenceId: SEQ_UID, frameTicks: FRAME_TICKS_30, moves: z1, easeStyle: "smooth" });
+
+    // Simulate setClipAnchorPoint shifting Anchor to (0.88, 0.88) and shifting ALL Position keyframes
+    const scList = pScale.getElementsByTagName("Keyframes")[0].textContent!.split(";").filter(Boolean);
+    const psList = pPos.getElementsByTagName("Keyframes")[0].textContent!.split(";").filter(Boolean);
+    const shiftedPs = psList
+      .map((tok, idx) => {
+        const parts = tok.split(",");
+        const [px, py] = parts[1].split(":").map(Number);
+        const s = parseFloat(scList[idx].split(",")[1]) / 100;
+        parts[1] = `${(px + s * 0.38).toFixed(6)}:${(py + s * 0.38).toFixed(6)}`;
+        return parts.join(",");
+      })
+      .join(";") + ";";
+    doc.setParamStatic(pAnchor, "-91445760000000000,0.88:0.88,0,0,0,0,0,0,5,4,0,0,0,0");
+    doc.setParamTimeVarying(pPos, shiftedPs);
+
+    // Apply Zoom #2 (3.5s..5.5s, Bottom-Right 145%) -> Zoom #1 must un-shift back to exact (0.275, 0.725)!
+    const z2 = buildManualIoMoves({
+      ctx: {
+        v1Clips: [mkClip0(6.7)],
+        inSec: 3.5,
+        outSec: 5.5,
+        fps: 30,
+        fpsExact: 30,
+        frameTicks: FRAME_TICKS_30.toString(),
+        v1Transitions: [],
+      },
+      targetNormX: 0.88,
+      targetNormY: 0.88,
+      zoomScalePct: 145,
+      transitionSec: 0.3,
+      usePremiereAnchor: false,
+    });
+    injectCameraMoves(doc, { sequenceId: SEQ_UID, frameTicks: FRAME_TICKS_30, moves: z2, easeStyle: "smooth" });
+
+    const finalPos = pPos
+      .getElementsByTagName("Keyframes")[0]
+      .textContent!.split(";")
+      .filter(Boolean)
+      .map((t) => t.split(",")[1].split(":").map(Number));
+    // Zoom #1 Top-Right (0.275, 0.725) AND Zoom #2 Bottom-Right (0.275, 0.275) both preserved!
+    expect(finalPos.some(([x, y]) => Math.abs(x - 0.275) < 0.002 && Math.abs(y - 0.725) < 0.002)).toBe(true);
+    expect(finalPos.some(([x, y]) => Math.abs(x - 0.275) < 0.002 && Math.abs(y - 0.275) < 0.002)).toBe(true);
+    expect(() => doc.validateIntegrity()).not.toThrow();
   });
 
   it("cancels spawnHelper immediately via AbortSignal without spawning processes", async () => {

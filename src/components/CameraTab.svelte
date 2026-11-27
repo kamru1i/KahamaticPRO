@@ -11,7 +11,6 @@
   } from "@lucide/svelte";
   import type {
     AutoTrackMode,
-    CameraFocusSource,
     CameraPanStop,
     CameraPresetConfig,
     EaseStyle,
@@ -74,15 +73,20 @@
   ] as const;
 
   let subMode = $state<"manual" | "auto">("manual");
-  let targetNormX = $state(0.5);
-  let targetNormY = $state(0.5);
+  let anchorNormX = $state(0.5);
+  let anchorNormY = $state(0.5);
   let dragging = $state(false);
-  let dragPreviewX = $state<number | null>(null);
-  let dragPreviewY = $state<number | null>(null);
   let padEl = $state<HTMLDivElement | null>(null);
   let framePreviewUrl = $state("");
   let capturingFrame = $state(false);
   let showPanStops = $state(false);
+
+  // Live 2-way Premiere Anchor sync state (coalesced in-flight queue so rapid drags never pile up)
+  let syncingPremiere = false;
+  let queuedSync: { x: number; y: number } | null = null;
+  let lastSyncSentMs = 0;
+  let suppressPremierePollUntil = 0;
+  let premiereSynced = $state(false);
 
   // Live Effect Controls Scale awareness: default matches clip's unzoomed base scale
   let clipBaseScale = $derived.by(() => {
@@ -106,13 +110,23 @@
     }
   });
 
+  // Live sync FROM Premiere Pro Program Monitor -> our unified Anchor Pad
+  $effect(() => {
+    const a = ctx?.activeAnchor;
+    if (!a || dragging || syncingPremiere || Date.now() < suppressPremierePollUntil) return;
+    const vx = Math.max(0, Math.min(1, Number(a.x.toFixed(3))));
+    const vy = Math.max(0, Math.min(1, Number(a.y.toFixed(3))));
+    if (Math.abs(vx - anchorNormX) > 0.004 || Math.abs(vy - anchorNormY) > 0.004) {
+      anchorNormX = vx;
+      anchorNormY = vy;
+    }
+    premiereSynced = true;
+  });
+
   // Multi-stop pan path inside I..O
   let panStops = $state<CameraPanStop[]>([]);
   let activeStopId = $state<string | null>(null);
   let stopSeq = 0;
-
-  let focusSource = $derived<CameraFocusSource>(cameraConfig.focusSource ?? "anchor");
-  let usePremiereAnchor = $derived(focusSource === "anchor");
 
   let frameW = $derived(ctx?.frameWidth || 1920);
   let frameH = $derived(ctx?.frameHeight || 1080);
@@ -121,46 +135,12 @@
     Boolean(ctx && ctx.inSec !== null && ctx.outSec !== null && ctx.outSec > ctx.inSec)
   );
 
-  let liveAnchorViewport = $derived.by(() => {
-    const a = ctx?.activeAnchor;
-    if (!a) return null;
-    // On unkeyframed clips, Anchor Point sits on screen at Position (posX, posY);
-    // on keyframed clips, read raw anchor (x, y) if user dragged it in Program Monitor.
-    const vx = a.isTimeVarying ? a.x : (a.posX ?? a.x);
-    const vy = a.isTimeVarying ? a.y : (a.posY ?? a.y);
-    return {
-      x: Math.max(0, Math.min(1, vx)),
-      y: Math.max(0, Math.min(1, vy)),
-      scale: a.scale,
-      isTimeVarying: Boolean(a.isTimeVarying),
-    };
-  });
-
   let activeStop = $derived(
     activeStopId ? panStops.find((s) => s.id === activeStopId) ?? null : null
   );
 
-  let startFocusX = $derived(
-    usePremiereAnchor && liveAnchorViewport ? liveAnchorViewport.x : targetNormX
-  );
-  let startFocusY = $derived(
-    usePremiereAnchor && liveAnchorViewport ? liveAnchorViewport.y : targetNormY
-  );
-
-  let displayFocusX = $derived(
-    dragPreviewX !== null
-      ? dragPreviewX
-      : activeStop
-        ? activeStop.targetNormX
-        : startFocusX
-  );
-  let displayFocusY = $derived(
-    dragPreviewY !== null
-      ? dragPreviewY
-      : activeStop
-        ? activeStop.targetNormY
-        : startFocusY
-  );
+  let displayFocusX = $derived(activeStop ? activeStop.targetNormX : anchorNormX);
+  let displayFocusY = $derived(activeStop ? activeStop.targetNormY : anchorNormY);
 
   let isCentered = $derived(
     Math.abs(displayFocusX - 0.5) < 0.01 && Math.abs(displayFocusY - 0.5) < 0.01
@@ -196,7 +176,7 @@
 
   let pathPoints = $derived.by(() => {
     const pts: Array<{ id: string | null; label: string; x: number; y: number }> = [
-      { id: null, label: "1", x: startFocusX, y: startFocusY },
+      { id: null, label: "1", x: anchorNormX, y: anchorNormY },
     ];
     sortedPanStops.forEach((st, idx) => {
       pts.push({ id: st.id, label: String(idx + 2), x: st.targetNormX, y: st.targetNormY });
@@ -220,7 +200,31 @@
     }
   }
 
-  async function commitFocusPoint(x: number, y: number, fromUserInteraction = true) {
+  async function flushPremiereAnchorSync() {
+    if (syncingPremiere || !queuedSync) return;
+    syncingPremiere = true;
+    try {
+      while (queuedSync) {
+        const next = queuedSync;
+        queuedSync = null;
+        lastSyncSentMs = Date.now();
+        suppressPremierePollUntil = Date.now() + 1200;
+        const ok = await onSetAnchorPoint(next.x, next.y);
+        premiereSynced = ok;
+      }
+    } finally {
+      syncingPremiere = false;
+    }
+  }
+
+  function schedulePremiereSync(x: number, y: number, immediate = false) {
+    queuedSync = { x, y };
+    if (immediate || Date.now() - lastSyncSentMs >= 85) {
+      void flushPremiereAnchorSync();
+    }
+  }
+
+  function setUnifiedPoint(x: number, y: number, syncImmediate = false) {
     const nx = Number(Math.max(0, Math.min(1, x)).toFixed(3));
     const ny = Number(Math.max(0, Math.min(1, y)).toFixed(3));
 
@@ -231,17 +235,10 @@
       return;
     }
 
-    targetNormX = nx;
-    targetNormY = ny;
-
-    if (usePremiereAnchor && fromUserInteraction) {
-      // Live-sync Premiere Pro's Program Monitor Anchor Point (zero frame shift on unkeyframed clips).
-      // If the clip already has keyframes, fall back to Target Pad cleanly so existing keyframes stay intact.
-      const synced = await onSetAnchorPoint(nx, ny);
-      if (!synced) {
-        update({ focusSource: "pad" });
-      }
-    }
+    anchorNormX = nx;
+    anchorNormY = ny;
+    suppressPremierePollUntil = Date.now() + 1200;
+    schedulePremiereSync(nx, ny, syncImmediate);
   }
 
   function readPadCoords(e: PointerEvent): { x: number; y: number } | null {
@@ -249,8 +246,8 @@
     const rect = padEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     return {
-      x: Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)).toFixed(3)),
-      y: Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)).toFixed(3)),
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
     };
   }
 
@@ -260,43 +257,21 @@
     if (!pt) return;
     dragging = true;
     (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
-    if (activeStopId) {
-      panStops = panStops.map((s) =>
-        s.id === activeStopId ? { ...s, targetNormX: pt.x, targetNormY: pt.y } : s
-      );
-    } else {
-      dragPreviewX = pt.x;
-      dragPreviewY = pt.y;
-      targetNormX = pt.x;
-      targetNormY = pt.y;
-    }
+    setUnifiedPoint(pt.x, pt.y, true);
   }
 
   function handlePadPointerMove(e: PointerEvent) {
     if (!dragging) return;
     const pt = readPadCoords(e);
     if (!pt) return;
-    if (activeStopId) {
-      panStops = panStops.map((s) =>
-        s.id === activeStopId ? { ...s, targetNormX: pt.x, targetNormY: pt.y } : s
-      );
-    } else {
-      dragPreviewX = pt.x;
-      dragPreviewY = pt.y;
-      targetNormX = pt.x;
-      targetNormY = pt.y;
-    }
+    setUnifiedPoint(pt.x, pt.y, false);
   }
 
-  async function handlePadPointerUp() {
+  function handlePadPointerUp() {
     if (!dragging) return;
     dragging = false;
-    const finalX = dragPreviewX;
-    const finalY = dragPreviewY;
-    dragPreviewX = null;
-    dragPreviewY = null;
-    if (!activeStopId && finalX !== null && finalY !== null) {
-      await commitFocusPoint(finalX, finalY, true);
+    if (!activeStopId) {
+      schedulePremiereSync(anchorNormX, anchorNormY, true);
     }
   }
 
@@ -360,14 +335,14 @@
       displayFocusY,
       cameraConfig.transitionSec,
       cameraConfig.defaultEase,
-      usePremiereAnchor && !activeStop,
+      false,
       targetScaleOverride
     );
   }
 </script>
 
 <div class="divide-y divide-[#2a2a2e] text-[11px]">
-  <!-- Mode & Interactive Anchor / Focus Display -->
+  <!-- Mode & Unified 2-Way Live Anchor Display -->
   <section class="space-y-2.5 px-3 py-3">
     <div class="flex items-center justify-between gap-2">
       <div class="grid flex-1 grid-cols-2 rounded bg-[#141416] p-0.5">
@@ -404,71 +379,49 @@
     </div>
 
     {#if subMode === "manual"}
-      <!-- Anchor Source Switch, Live Coords & Frame Grab -->
+      <!-- Unified Live Anchor Header -->
       <div class="flex items-center justify-between gap-1.5">
-        <div class="flex items-center gap-0.5 rounded bg-[#141416] p-0.5">
-          <button
-            type="button"
-            disabled={busy}
-            onclick={() => {
-              activeStopId = null;
-              update({ focusSource: "anchor" });
-            }}
-            title="Live Premiere Anchor Point — drag here or in Program Monitor"
-            class={`rounded-[3px] px-2 py-0.5 text-[10px] font-medium transition ${
-              usePremiereAnchor && !activeStop
-                ? "bg-[#2c2c32] text-zinc-100"
-                : "text-zinc-500 hover:text-zinc-300"
-            }`}
-          >
-            Premiere Anchor
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onclick={() => update({ focusSource: "pad" })}
-            title="Custom Target Pad coordinates"
-            class={`rounded-[3px] px-2 py-0.5 text-[10px] font-medium transition ${
-              !usePremiereAnchor || activeStop
-                ? "bg-[#2c2c32] text-zinc-100"
-                : "text-zinc-500 hover:text-zinc-300"
-            }`}
-          >
-            Target Pad
-          </button>
-        </div>
-
-        <div class="flex items-center gap-1">
+        <div class="flex items-center gap-1.5">
           {#if activeStop}
             <button
               type="button"
               onclick={() => (activeStopId = null)}
-              class="rounded bg-[#27241e] px-1.5 py-0.5 text-[10px] text-amber-300 hover:bg-[#332e24]"
+              class="rounded bg-[#27241e] px-1.5 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-[#332e24]"
             >
-              Stop #{sortedPanStops.findIndex((s) => s.id === activeStop?.id) + 2} · Done
+              Pan Stop #{sortedPanStops.findIndex((s) => s.id === activeStop?.id) + 2} · Done
             </button>
           {:else}
-            <span class="font-mono text-[10px] text-zinc-400">
-              {Math.round(displayFocusX * 100)}%, {Math.round(displayFocusY * 100)}%
-            </span>
-            {#if !isCentered}
-              <button
-                type="button"
-                disabled={busy}
-                onclick={() => commitFocusPoint(0.5, 0.5, true)}
-                title="Reset focus/anchor to center (50%, 50%)"
-                class="rounded px-1 py-0.5 text-[9px] text-zinc-500 hover:bg-[#27272c] hover:text-zinc-200"
-              >
-                Reset
-              </button>
+            <span class="text-[10px] font-medium text-zinc-300">Anchor Point</span>
+            {#if ctx && premiereSynced}
+              <span
+                class="h-1.5 w-1.5 rounded-full bg-amber-400"
+                title="2-way synced with Premiere Pro Program Monitor"
+              ></span>
             {/if}
+          {/if}
+        </div>
+
+        <div class="flex items-center gap-1">
+          <span class="font-mono text-[10px] text-zinc-400">
+            {Math.round(displayFocusX * 100)}%, {Math.round(displayFocusY * 100)}%
+          </span>
+          {#if !isCentered}
+            <button
+              type="button"
+              disabled={busy}
+              onclick={() => setUnifiedPoint(0.5, 0.5, true)}
+              title="Reset Anchor Point to center (50%, 50%)"
+              class="rounded px-1 py-0.5 text-[9px] text-zinc-500 hover:bg-[#27272c] hover:text-zinc-200"
+            >
+              Reset
+            </button>
           {/if}
           <button
             type="button"
             disabled={busy || capturingFrame}
             onclick={handleGrabFrame}
             title="Grab playhead frame as preview background"
-            class="flex items-center gap-1 rounded border border-[#2f2f35] bg-[#222226] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-[#2c2c32] disabled:opacity-40"
+            class="flex items-center justify-center rounded border border-[#2f2f35] bg-[#222226] px-1.5 py-0.5 text-zinc-300 hover:bg-[#2c2c32] disabled:opacity-40"
           >
             <Camera class="h-3 w-3" />
           </button>
@@ -485,15 +438,15 @@
         </div>
       </div>
 
-      <!-- Interactive Anchor / Target Display -->
+      <!-- Unified Interactive Anchor Pad (2-Way Synced with Premiere Program Monitor) -->
       <div class="flex justify-center">
         <div
           bind:this={padEl}
           role="slider"
           tabindex="0"
-          aria-label="Draggable anchor and camera focus display"
+          aria-label="Draggable live anchor point pad"
           aria-valuenow={Math.round(displayFocusX * 100)}
-          style={`aspect-ratio: ${frameW} / ${frameH}; max-height: ${isPortrait ? "180px" : "146px"};`}
+          style={`aspect-ratio: ${frameW} / ${frameH}; max-height: ${isPortrait ? "180px" : "148px"};`}
           onpointerdown={handlePadPointerDown}
           onpointermove={handlePadPointerMove}
           onpointerup={handlePadPointerUp}
@@ -515,17 +468,17 @@
           <div class="pointer-events-none absolute inset-x-0 top-1/3 h-px bg-[#222227]"></div>
           <div class="pointer-events-none absolute inset-x-0 top-2/3 h-px bg-[#222227]"></div>
 
-          <!-- Active Crosshair Guide Lines (always visible softly, stronger while dragging) -->
+          <!-- Active Crosshair Guide Lines -->
           <div
             style={`left: ${displayFocusX * 100}%;`}
             class={`pointer-events-none absolute inset-y-0 w-px ${
-              dragging ? "bg-amber-400/45" : "bg-zinc-600/20"
+              dragging ? "bg-amber-400/50" : "bg-zinc-600/20"
             }`}
           ></div>
           <div
             style={`top: ${displayFocusY * 100}%;`}
             class={`pointer-events-none absolute inset-x-0 h-px ${
-              dragging ? "bg-amber-400/45" : "bg-zinc-600/20"
+              dragging ? "bg-amber-400/50" : "bg-zinc-600/20"
             }`}
           ></div>
 
@@ -546,7 +499,7 @@
             </svg>
           {/if}
 
-          <!-- Zoomed Viewport Crop Box (shown clearly when Scale > Base) -->
+          <!-- Zoomed Viewport Crop Box -->
           {#if hasPreviewCrop}
             <div
               style={`left: ${boxLeft}%; top: ${boxTop}%; width: ${boxW}%; height: ${boxH}%;`}
@@ -572,7 +525,7 @@
               </div>
             {/each}
           {:else}
-            <!-- Authentic Premiere-style Draggable Anchor Point Reticle -->
+            <!-- Draggable Anchor Point Reticle -->
             <div
               style={`left: ${displayFocusX * 100}%; top: ${displayFocusY * 100}%; transform: translate(-50%, -50%);`}
               class="pointer-events-none absolute"
@@ -582,15 +535,15 @@
                   cx="12"
                   cy="12"
                   r="6"
-                  fill="rgba(245, 158, 11, 0.16)"
-                  stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"}
+                  fill="rgba(245, 158, 11, 0.18)"
+                  stroke="#f59e0b"
                   stroke-width="1.6"
                 />
-                <line x1="12" y1="2" x2="12" y2="7" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
-                <line x1="12" y1="17" x2="12" y2="22" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
-                <line x1="2" y1="12" x2="7" y2="12" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
-                <line x1="17" y1="12" x2="22" y2="12" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
-                <circle cx="12" cy="12" r="1.6" fill="#f59e0b" />
+                <line x1="12" y1="2" x2="12" y2="7" stroke="#f59e0b" stroke-width="1.4" />
+                <line x1="12" y1="17" x2="12" y2="22" stroke="#f59e0b" stroke-width="1.4" />
+                <line x1="2" y1="12" x2="7" y2="12" stroke="#f59e0b" stroke-width="1.4" />
+                <line x1="17" y1="12" x2="22" y2="12" stroke="#f59e0b" stroke-width="1.4" />
+                <circle cx="12" cy="12" r="1.6" fill="#fef3c7" />
               </svg>
             </div>
           {/if}
@@ -605,7 +558,7 @@
           <button
             type="button"
             disabled={busy}
-            onclick={() => commitFocusPoint(spot.x, spot.y, true)}
+            onclick={() => setUnifiedPoint(spot.x, spot.y, true)}
             class={`rounded py-1 font-mono text-[9px] transition ${
               isSelected
                 ? "bg-amber-500 font-semibold text-zinc-950"
@@ -770,17 +723,17 @@
             disabled={busy || !canApplyManualZoom}
             title={
               canApplyManualZoom
-                ? "Apply zoom across In/Out"
+                ? "Apply zoom across In/Out toward Anchor Point"
                 : `Increase scale above ${formatScale(clipBaseScale)} to zoom`
             }
             onclick={() =>
               onRunManualZoom(
-                targetNormX,
-                targetNormY,
+                anchorNormX,
+                anchorNormY,
                 manualZoomScalePct,
                 cameraConfig.transitionSec,
                 cameraConfig.defaultEase,
-                usePremiereAnchor,
+                false,
                 sortedPanStops.length > 0 ? sortedPanStops : undefined
               )
             }
@@ -821,7 +774,7 @@
           type="button"
           disabled={busy || !ctx}
           onclick={handleSlidePanAtPlayhead}
-          title="Slide smoothly to selected target while staying zoomed at current playhead"
+          title="Slide smoothly to Anchor Point while staying zoomed at current playhead"
           class={`flex w-full items-center justify-center gap-1.5 rounded border py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-35 ${
             isZoomedAtPlayhead
               ? "border-amber-500/70 bg-[#27241e] text-amber-200 hover:bg-[#312c22]"

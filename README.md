@@ -42,13 +42,13 @@ You do **not** need Python, FFmpeg, Whisper, Node.js, or Swift installed on your
 2. Drag `KahamaticPRO.zxp` into **ZXPInstaller** to install for Adobe Premiere Pro.
 3. Restart Premiere Pro and open **`Window > Extensions > KahamaticPRO`**.
 
-*(If macOS Premiere Pro blocks unsigned debug panels during local testing, run `defaults write com.adobe.CSXS.12 PlayerDebugMode 1` — `npm run deploy:mac` does this automatically for `CSXS.9..14`.)*
+*(If macOS Premiere Pro blocks unsigned debug panels during local testing, run `defaults write com.adobe.CSXS.12 PlayerDebugMode 1` — `pnpm deploy:mac` does this automatically for `CSXS.9..14`.)*
 
 ### Option B — Local Windows -> Mac SSH Dev Sync
 From this Windows workspace:
 ```bash
-npm install
-npm run deploy:mac
+pnpm install
+pnpm deploy:mac
 ```
 This builds `dist-cep/`, streams it via `tar | ssh` to `~/Library/Application Support/Adobe/CEP/extensions/com.kahamatic.pro`, and compiles `native/KahamaticHelper.swift` natively on your Mac.
 
@@ -70,7 +70,7 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 GitHub Actions (`.github/workflows/release.yml`) runs on `macos-latest`:
-- Runs `npm ci && npm test && npm run build`
+- Runs `pnpm install --frozen-lockfile && pnpm test && pnpm build`
 - Compiles `native/KahamaticHelper.swift` (`arm64-apple-macos13.0`) + ad-hoc `codesign`
 - Packages `KahamaticPRO.zxp` + `KahamaticPRO-update.zip` + `latest.json` onto GitHub Releases
 

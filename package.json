@@ -4,13 +4,14 @@
   "private": true,
   "description": "KahamaticPRO — Universal Adobe Premiere Pro CEP Extension with Native Apple Silicon Media Engine & Gemini AI",
   "type": "module",
+  "packageManager": "pnpm@12.15.0",
   "scripts": {
     "dev": "vite",
     "extract-templates": "python scripts/extract-templates.py",
     "build": "vite build && node scripts/assemble-cep.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
     "test": "vitest run",
-    "deploy:mac": "npm run build && node scripts/deploy-mac.mjs"
+    "deploy:mac": "pnpm build && node scripts/deploy-mac.mjs"
   },
   "dependencies": {
     "@lucide/svelte": "^1.79.0",

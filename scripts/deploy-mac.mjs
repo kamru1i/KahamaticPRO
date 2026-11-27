@@ -18,7 +18,7 @@ function runOrThrow(cmd, args, opts = {}) {
 
 function main() {
   if (!fs.existsSync(DIST_CEP)) {
-    throw new Error("dist-cep/ missing. Run 'npm run build' first.");
+    throw new Error("dist-cep/ missing. Run 'pnpm build' first.");
   }
   if (!fs.existsSync(SWIFT_SRC)) {
     throw new Error(`Missing native Swift source: ${SWIFT_SRC}`);

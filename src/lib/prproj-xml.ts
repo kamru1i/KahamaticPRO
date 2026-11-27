@@ -1706,8 +1706,8 @@ export function injectCameraMoves(
     if (!pPos || !pScale) continue;
 
     const existingScaleKfs = parseExistingScalarKeyframes(pScale);
-    const existingPosKfs = parseExistingPointKeyframes(pPos);
-    const isAlreadyKeyframed = existingScaleKfs.length >= 2 || existingPosKfs.length >= 2;
+    const rawExistingPosKfs = parseExistingPointKeyframes(pPos);
+    const isAlreadyKeyframed = existingScaleKfs.length >= 2 || rawExistingPosKfs.length >= 2;
 
     const anchorKfs = parseExistingPointKeyframes(pAnchor);
     const userAnchor: [number, number] =
@@ -1722,7 +1722,7 @@ export function injectCameraMoves(
     // zoom accurately into the chosen corner/spot AND multiple zooms on the same clip stay compatible.
     let canonBasePos: [number, number];
     if (isAlreadyKeyframed) {
-      canonBasePos = parsePointStartKf(pPos, existingPosKfs[0]?.[1] ?? [0.5, 0.5]);
+      canonBasePos = parsePointStartKf(pPos, rawExistingPosKfs[0]?.[1] ?? [0.5, 0.5]);
     } else {
       const rawBasePos = parsePointStartKf(pPos, [0.5, 0.5]);
       canonBasePos = [
@@ -1730,6 +1730,16 @@ export function injectCameraMoves(
         rawBasePos[1] + sBase * (0.5 - userAnchor[1]),
       ];
     }
+
+    // If setClipAnchorPoint relocated Anchor Point on an already-keyframed clip by shifting all
+    // Position keyframes by +s_k*(userAnchor - 0.5), un-shift them cleanly back to canonical (0.5, 0.5).
+    const existingPosKfs = canonicalizeShiftedPosKfs(
+      rawExistingPosKfs,
+      existingScaleKfs,
+      canonBasePos,
+      baseScale,
+      userAnchor
+    );
 
     // Exact on-screen viewport coordinate where Premiere's Anchor Point sits at base framing
     const anchorViewportX = Math.max(0, Math.min(1, canonBasePos[0] + sBase * (userAnchor[0] - 0.5)));
@@ -1818,6 +1828,34 @@ export function injectCameraMoves(
   }
 
   return applied;
+}
+
+function canonicalizeShiftedPosKfs(
+  rawPosKfs: Array<[bigint, [number, number]]>,
+  scaleKfs: Array<[bigint, number]>,
+  canonBasePos: [number, number],
+  baseScale: number,
+  userAnchor: [number, number]
+): Array<[bigint, [number, number]]> {
+  if (rawPosKfs.length === 0) return rawPosKfs;
+  const dx = userAnchor[0] - 0.5;
+  const dy = userAnchor[1] - 0.5;
+  if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) return rawPosKfs;
+
+  const [t0, p0] = rawPosKfs[0];
+  const s0 = Math.max(1.0, sampleScalarKfs(scaleKfs, t0, baseScale) / 100.0);
+  const expX = canonBasePos[0] + s0 * dx;
+  const expY = canonBasePos[1] + s0 * dy;
+  const distShifted = Math.hypot(p0[0] - expX, p0[1] - expY);
+  const distUnshifted = Math.hypot(p0[0] - canonBasePos[0], p0[1] - canonBasePos[1]);
+
+  if (distShifted < 0.025 && distShifted < distUnshifted) {
+    return rawPosKfs.map(([tk, [px, py]]) => {
+      const sK = Math.max(1.0, sampleScalarKfs(scaleKfs, tk, baseScale) / 100.0);
+      return [tk, [px - sK * dx, py - sK * dy]];
+    });
+  }
+  return rawPosKfs;
 }
 
 function sampleScalarKfs(kfs: Array<[bigint, number]>, tick: bigint, fallback: number): number {
@@ -1918,14 +1956,22 @@ export function injectZoomedPanMove(
   if (!pPos || !pScale) throw new Error("Motion Position/Scale parameters missing.");
 
   const existingScaleKfs = parseExistingScalarKeyframes(pScale);
-  const existingPosKfs = parseExistingPointKeyframes(pPos);
+  const rawExistingPosKfs = parseExistingPointKeyframes(pPos);
   const baseScale = parseScalarStartKf(pScale, existingScaleKfs[0]?.[1] ?? 100);
   const sBase = Math.max(1.0, baseScale / 100.0);
-  const canonBasePos = parsePointStartKf(pPos, existingPosKfs[0]?.[1] ?? [0.5, 0.5]);
+  const canonBasePos = parsePointStartKf(pPos, rawExistingPosKfs[0]?.[1] ?? [0.5, 0.5]);
 
   const anchorKfs = parseExistingPointKeyframes(pAnchor);
   const userAnchor: [number, number] =
     anchorKfs.length > 0 ? anchorKfs[anchorKfs.length - 1][1] : parsePointStartKf(pAnchor, [0.5, 0.5]);
+
+  const existingPosKfs = canonicalizeShiftedPosKfs(
+    rawExistingPosKfs,
+    existingScaleKfs,
+    canonBasePos,
+    baseScale,
+    userAnchor
+  );
 
   const panTlTicks = frameToTicks(opts.panStartTlFrame, opts.frameTicks);
   const rawPanTick = vcInTicks + (panTlTicks - tlStartTicks);

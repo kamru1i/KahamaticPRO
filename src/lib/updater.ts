@@ -126,7 +126,7 @@ export async function checkForUpdates(githubRepo: string, githubToken = ""): Pro
 
 export async function installSelfUpdate(downloadUrl: string, githubToken = ""): Promise<void> {
   if (typeof process !== "undefined" && process.platform !== "darwin") {
-    throw new Error("In-app auto-update requires macOS (/usr/bin/ditto). Use 'npm run deploy:mac' from Windows.");
+    throw new Error("In-app auto-update requires macOS (/usr/bin/ditto). Use 'pnpm deploy:mac' from Windows.");
   }
   const fs = nodeRequire<typeof import("node:fs")>("fs");
   const os = nodeRequire<typeof import("node:os")>("os");

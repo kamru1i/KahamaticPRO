@@ -718,11 +718,15 @@
       if (!busy) refreshContext(true, true);
     };
     window.addEventListener("focus", onFocus);
+    let pollTick = 0;
     const timer = window.setInterval(() => {
-      if (!busy && !document.hidden) {
+      if (busy || document.hidden) return;
+      pollTick += 1;
+      // Snappy ~1s live Anchor sync on Camera tab; relaxed ~2s elsewhere
+      if (activeTab === "camera" || pollTick % 2 === 0) {
         refreshContext(true, true);
       }
-    }, 2400);
+    }, 1000);
     return () => {
       window.removeEventListener("focus", onFocus);
       window.clearInterval(timer);

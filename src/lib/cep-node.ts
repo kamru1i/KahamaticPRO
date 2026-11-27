@@ -77,7 +77,7 @@ export function getHelperBinaryPath(): string {
   const p = path.join(getExtensionRoot(), "bin", "kahamatic-helper");
   if (!fs.existsSync(p)) {
     throw new Error(
-      `Native macOS helper not found at ${p}. Rebuild via GitHub Actions or run 'npm run deploy:mac'.`
+      `Native macOS helper not found at ${p}. Rebuild via GitHub Actions or run 'pnpm deploy:mac'.`
     );
   }
   return p;

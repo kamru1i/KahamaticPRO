@@ -462,11 +462,36 @@ if (typeof $._Kahamatic === "undefined") {
                   var ax = Number(ancVal[0]);
                   var ay = Number(ancVal[1]);
                   if (isFinite(ax) && isFinite(ay)) {
+                    var sBaseNorm = (isFinite(baseScVal) && baseScVal > 1) ? (baseScVal / 100.0) : 1.0;
+                    var pxNum = (posVal && posVal.length >= 2 && isFinite(Number(posVal[0]))) ? Number(posVal[0]) : ax;
+                    var pyNum = (posVal && posVal.length >= 2 && isFinite(Number(posVal[1]))) ? Number(posVal[1]) : ay;
+                    var vpX = !scTv ? pxNum : Math.max(0, Math.min(1, ax));
+                    var vpY = !scTv ? pyNum : Math.max(0, Math.min(1, ay));
+                    if (scTv && mComp.properties[0] && mComp.properties[0].getKeys && mComp.properties[0].getValueAtKey) {
+                      try {
+                        var pKeys0 = mComp.properties[0].getKeys();
+                        if (pKeys0 && pKeys0.length > 0) {
+                          var k0Pos = mComp.properties[0].getValueAtKey(pKeys0[0]);
+                          if (k0Pos && k0Pos.length >= 2 && isFinite(Number(k0Pos[0])) && isFinite(Number(k0Pos[1]))) {
+                            var k0x = Number(k0Pos[0]);
+                            var k0y = Number(k0Pos[1]);
+                            // If keyframe[0] was anchor-shifted with ax/ay, k0Pos equals the exact viewport target
+                            if (Math.abs(k0x - 0.5) > 0.005 || Math.abs(k0y - 0.5) > 0.005 || (Math.abs(ax - 0.5) < 0.005 && Math.abs(ay - 0.5) < 0.005)) {
+                              vpX = Math.max(0, Math.min(1, k0x));
+                              vpY = Math.max(0, Math.min(1, k0y));
+                            } else {
+                              vpX = Math.max(0, Math.min(1, 0.5 + sBaseNorm * (ax - 0.5)));
+                              vpY = Math.max(0, Math.min(1, 0.5 + sBaseNorm * (ay - 0.5)));
+                            }
+                          }
+                        }
+                      } catch (ignoreVpErr) {}
+                    }
                     activeAnchor = {
-                      x: ax,
-                      y: ay,
-                      posX: (posVal && posVal.length >= 2 && isFinite(Number(posVal[0]))) ? Number(posVal[0]) : ax,
-                      posY: (posVal && posVal.length >= 2 && isFinite(Number(posVal[1]))) ? Number(posVal[1]) : ay,
+                      x: vpX,
+                      y: vpY,
+                      posX: pxNum,
+                      posY: pyNum,
                       scale: isFinite(scVal) ? scVal : 100,
                       baseScale: isFinite(baseScVal) ? baseScVal : (isFinite(scVal) ? scVal : 100),
                       isTimeVarying: scTv
@@ -625,18 +650,11 @@ if (typeof $._Kahamatic === "undefined") {
       var posTv = Boolean(pPos.isTimeVarying && pPos.isTimeVarying());
       var scTv = Boolean(pScale.isTimeVarying && pScale.isTimeVarying());
       var ancTv = Boolean(pAnc.isTimeVarying && pAnc.isTimeVarying());
-      if (posTv || scTv || ancTv) {
-        // Never overwrite existing camera keyframes; UI seamlessly uses Target Pad coordinates
-        return kmJsonVal({ ok: true, synced: false, reason: "keyframed" });
+      if (ancTv) {
+        return kmJsonVal({ ok: true, synced: false, reason: "anchor_keyframed" });
       }
 
-      var oldPos = pPos.getValue();
       var oldAnc = pAnc.getValue();
-      var rawSc = Number(pScale.getValue());
-      var sBase = (isFinite(rawSc) && rawSc > 1) ? (rawSc / 100.0) : 1.0;
-
-      var oldPx = (oldPos && oldPos.length >= 2 && isFinite(Number(oldPos[0]))) ? Number(oldPos[0]) : 0.5;
-      var oldPy = (oldPos && oldPos.length >= 2 && isFinite(Number(oldPos[1]))) ? Number(oldPos[1]) : 0.5;
       var oldAx = (oldAnc && oldAnc.length >= 2 && isFinite(Number(oldAnc[0]))) ? Number(oldAnc[0]) : 0.5;
       var oldAy = (oldAnc && oldAnc.length >= 2 && isFinite(Number(oldAnc[1]))) ? Number(oldAnc[1]) : 0.5;
 
@@ -645,23 +663,82 @@ if (typeof $._Kahamatic === "undefined") {
       if (!isFinite(targetVpX)) targetVpX = 0.5;
       if (!isFinite(targetVpY)) targetVpY = 0.5;
 
-      // Exact zero-shift frame-preserving anchor relocation:
-      // canonPos = oldPos + sBase * (0.5 - oldAnc), newAnc = 0.5 + (targetVp - canonPos) / sBase
-      var canonPx = oldPx + sBase * (0.5 - oldAx);
-      var canonPy = oldPy + sBase * (0.5 - oldAy);
+      var posKeys = (posTv && pPos.getKeys) ? pPos.getKeys() : null;
+      var hasPosKeys = Boolean(posTv && posKeys && posKeys.length > 0 && pPos.getValueAtKey && pPos.setValueAtKey);
+
+      var sBase = 1.0;
+      var refPx = 0.5;
+      var refPy = 0.5;
+
+      if (hasPosKeys) {
+        var k0 = posKeys[0];
+        var p0 = pPos.getValueAtKey(k0);
+        if (p0 && p0.length >= 2 && isFinite(Number(p0[0])) && isFinite(Number(p0[1]))) {
+          refPx = Number(p0[0]);
+          refPy = Number(p0[1]);
+        }
+        var sc0 = (scTv && pScale.getValueAtTime) ? Number(pScale.getValueAtTime(k0)) : Number(pScale.getValue());
+        sBase = (isFinite(sc0) && sc0 > 1) ? (sc0 / 100.0) : 1.0;
+      } else {
+        var oldPos = pPos.getValue();
+        refPx = (oldPos && oldPos.length >= 2 && isFinite(Number(oldPos[0]))) ? Number(oldPos[0]) : 0.5;
+        refPy = (oldPos && oldPos.length >= 2 && isFinite(Number(oldPos[1]))) ? Number(oldPos[1]) : 0.5;
+        var rawSc = Number(pScale.getValue());
+        sBase = (isFinite(rawSc) && rawSc > 1) ? (rawSc / 100.0) : 1.0;
+      }
+
+      // Exact zero-shift frame-preserving anchor relocation across static or keyframed Position!
+      var canonPx = refPx + sBase * (0.5 - oldAx);
+      var canonPy = refPy + sBase * (0.5 - oldAy);
       var newAx = 0.5 + (targetVpX - canonPx) / sBase;
       var newAy = 0.5 + (targetVpY - canonPy) / sBase;
-      var newPx = oldPx + sBase * (newAx - oldAx);
-      var newPy = oldPy + sBase * (newAy - oldAy);
+      var dx = newAx - oldAx;
+      var dy = newAy - oldAy;
 
-      pAnc.setValue([newAx, newAy], true);
+      if (Math.abs(dx) < 1e-5 && Math.abs(dy) < 1e-5) {
+        return kmJsonVal({
+          ok: true,
+          synced: true,
+          x: targetVpX,
+          y: targetVpY,
+          posX: refPx,
+          posY: refPy
+        });
+      }
+
+      if (hasPosKeys) {
+        pAnc.setValue([newAx, newAy], false);
+        for (var ki = 0; ki < posKeys.length; ki++) {
+          var kt = posKeys[ki];
+          var kp = pPos.getValueAtKey(kt);
+          if (!kp || kp.length < 2) continue;
+          var kpx = Number(kp[0]);
+          var kpy = Number(kp[1]);
+          var ksVal = (scTv && pScale.getValueAtTime) ? Number(pScale.getValueAtTime(kt)) : Number(pScale.getValue());
+          var sK = (isFinite(ksVal) && ksVal > 1) ? (ksVal / 100.0) : sBase;
+          var isLast = (ki === posKeys.length - 1);
+          pPos.setValueAtKey(kt, [kpx + sK * dx, kpy + sK * dy], isLast);
+        }
+        return kmJsonVal({
+          ok: true,
+          synced: true,
+          x: targetVpX,
+          y: targetVpY,
+          posX: refPx + sBase * dx,
+          posY: refPy + sBase * dy
+        });
+      }
+
+      var newPx = refPx + sBase * dx;
+      var newPy = refPy + sBase * dy;
+      pAnc.setValue([newAx, newAy], false);
       pPos.setValue([newPx, newPy], true);
 
       return kmJsonVal({
         ok: true,
         synced: true,
-        x: newAx,
-        y: newAy,
+        x: targetVpX,
+        y: targetVpY,
         posX: newPx,
         posY: newPy
       });
