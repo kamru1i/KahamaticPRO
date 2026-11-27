@@ -109,8 +109,20 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
   },
 ];
 
+const KINETIC_STYLE_VALUES = [
+  "static",
+  "soft-fade",
+  "smooth-scale",
+  "mask-wipe",
+  "word-punch",
+  "clean-rise",
+  "pop-bounce",
+  "kinetic-stack",
+  "slide-whip",
+] as const;
+
 export const TextPresetSchema = z.object({
-  style: z.enum(["static", "clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"]).catch("clean-rise"),
+  style: z.enum(KINETIC_STYLE_VALUES).catch("clean-rise"),
   chunkMode: z.enum(["word", "chunk", "card"]).optional(),
   defaultDurationSec: z.number().finite().min(0.5).max(30).optional(),
   fontPostScript: z.string().min(1).catch("BanglaMN-Bold"),
@@ -136,7 +148,7 @@ export const SubtitlePresetSchema = z.object({
   scope: z.enum(["full", "io"]).catch("full"),
   maxWordsPerCue: z.number().int().min(1).max(10).catch(4),
   displayMode: z.enum(["cue", "word"]).catch("cue"),
-  style: z.enum(["static", "clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"]).catch("clean-rise"),
+  style: z.enum(KINETIC_STYLE_VALUES).catch("clean-rise"),
   fontPostScript: z.string().min(1).catch("BanglaMN-Bold"),
   fontSize: z.number().finite().min(16).max(220).catch(68),
   colorHex: z

@@ -1,4 +1,13 @@
-export type KineticStyle = "static" | "clean-rise" | "pop-bounce" | "kinetic-stack" | "slide-whip";
+export type KineticStyle =
+  | "static"
+  | "soft-fade"
+  | "smooth-scale"
+  | "mask-wipe"
+  | "word-punch"
+  | "clean-rise"
+  | "pop-bounce"
+  | "kinetic-stack"
+  | "slide-whip";
 export type TextChunkMode = "word" | "chunk" | "card";
 export type SubtitleDisplayMode = "cue" | "word";
 export type SubtitleLanguage = "bn" | "en" | "banglish" | "auto";

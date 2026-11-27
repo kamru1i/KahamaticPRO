@@ -482,6 +482,35 @@ func gridTargetNorm(mode: String) -> (x: Double, y: Double, anchorMode: String) 
     }
 }
 
+func choosePunchEmphasisIndex(words: [String]) -> Int {
+    if words.count <= 1 { return 0 }
+    var bestIdx = words.count - 1
+    var bestScore = -1
+    for (i, w) in words.enumerated() {
+        let stripped = w.trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        let hasDigit = stripped.rangeOfCharacter(from: .decimalDigits) != nil
+        let score = stripped.count + (hasDigit ? 5 : 0) + (i == words.count - 1 ? 1 : 0)
+        if score >= bestScore {
+            bestScore = score
+            bestIdx = i
+        }
+    }
+    return bestIdx
+}
+
+func contrastAccentHex(for mainHex: String) -> String {
+    let clean = mainHex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+    if clean.count == 6, let val = UInt32(clean, radix: 16) {
+        let r = (val >> 16) & 0xFF
+        let g = (val >> 8) & 0xFF
+        let b = val & 0xFF
+        if r > 210 && g > 210 && b > 210 {
+            return "#F4AD00"
+        }
+    }
+    return "#FFFFFF"
+}
+
 func cmdAlignIoWords(inPath: String, outPath: String) throws {
     let inp = try JSONDecoder().decode(AlignIoInput.self, from: Data(contentsOf: URL(fileURLWithPath: inPath)))
     let fw = Double(max(320, inp.frameWidth))
@@ -562,7 +591,15 @@ func cmdAlignIoWords(inPath: String, outPath: String) throws {
         }
     } else {
         // Horizontal line layout with automatic 2-line wrap + 40px H / 10px V halo scan
-        let metrics = words.map { measureWordCoreText(word: $0, fontPostScript: inp.fontPostScript, fontSize: inp.fontSize) }
+        let isWordPunch = inp.style == "word-punch" && n >= 2
+        let punchIdx = isWordPunch ? choosePunchEmphasisIndex(words: words) : -1
+        let punchAccent = isWordPunch ? contrastAccentHex(for: inp.colorHex) : nil
+        let wordFontSizes = (0..<n).map { i -> Double in
+            (isWordPunch && i == punchIdx) ? round(inp.fontSize * 1.12) : inp.fontSize
+        }
+        let metrics = (0..<n).map { i in
+            measureWordCoreText(word: words[i], fontPostScript: inp.fontPostScript, fontSize: wordFontSizes[i])
+        }
         let singleLineW = metrics.reduce(0.0) { $0 + $1.adv } + Double(max(0, n - 1)) * inp.wordSpacingPx
 
         // Wrap into 2 balanced rows if width exceeds 88% of sequence width
@@ -665,8 +702,8 @@ func cmdAlignIoWords(inPath: String, outPath: String) throws {
                     centerX: centerX,
                     centerY: centerY,
                     lineIdx: rIdx,
-                    fontSize: nil,
-                    colorHex: nil,
+                    fontSize: (isWordPunch && wi == punchIdx) ? wordFontSizes[wi] : nil,
+                    colorHex: (isWordPunch && wi == punchIdx) ? punchAccent : nil,
                     widthPx: m.inkW,
                     heightPx: m.h
                 ))
@@ -1243,6 +1280,8 @@ func cmdLayoutSubtitleCues(inPath: String, outPath: String) throws {
             // Prefer exact native word timestamps from gemini-3.5-transcribe when word counts match;
             // fall back to Apple Silicon vDSP acoustic onset detection if the user edited the cue text.
             let useStack = inp.style == "kinetic-stack"
+            let useWordPunch = inp.style == "word-punch" && words.count > 1
+            let punchIdx = useWordPunch ? choosePunchEmphasisIndex(words: words) : -1
             var onsets: [Double] = []
             if let nativeWords = cue.words, nativeWords.count == words.count {
                 var prevOnset = cueStartSnapped
@@ -1264,8 +1303,9 @@ func cmdLayoutSubtitleCues(inPath: String, outPath: String) throws {
             }
 
             let wordInfos = (0..<words.count).map { i -> (m: WordMetrics, fs: Double, col: String?) in
-                let isAccent = useStack && i == words.count - 1 && words.count > 1
-                let fs = isAccent ? round(inp.fontSize * 1.16) : inp.fontSize
+                let isAccent = (useStack && i == words.count - 1 && words.count > 1) || (useWordPunch && i == punchIdx)
+                let scaleMul = useWordPunch ? 1.12 : 1.16
+                let fs = isAccent ? round(inp.fontSize * scaleMul) : inp.fontSize
                 let m = measureWordCoreText(word: words[i], fontPostScript: inp.fontPostScript, fontSize: fs)
                 return (m, fs, isAccent ? accentHex : nil)
             }

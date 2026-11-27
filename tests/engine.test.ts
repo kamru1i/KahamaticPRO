@@ -124,13 +124,23 @@ describe("1. flatbuffer-text verified Adobe Text binary layout", () => {
   });
 });
 
-describe("2. prproj-xml kinetic text (all 5 styles incl. static, centerX/Y anchor, 9:16 VideoClipTrackItem FrameRect)", () => {
+describe("2. prproj-xml kinetic text (all 9 styles, centerX/Y anchor, 9:16 VideoClipTrackItem FrameRect)", () => {
   const sampleWords = [
     { word: "বীজগণিত", startSec: 1.0, endSec: 3.0, posX: 0.35, posY: 0.78, centerX: 0.41, centerY: 0.74, widthPx: 240, heightPx: 90 },
     { word: "থেকেই", startSec: 1.4, endSec: 3.0, posX: 0.55, posY: 0.78, centerX: 0.60, centerY: 0.74, widthPx: 190, heightPx: 90 },
   ];
 
-  it.each(["static", "clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"] as const)(
+  it.each([
+    "static",
+    "soft-fade",
+    "smooth-scale",
+    "mask-wipe",
+    "word-punch",
+    "clean-rise",
+    "pop-bounce",
+    "kinetic-stack",
+    "slide-whip",
+  ] as const)(
     "injects style '%s' cleanly on 16:9 (1920x1080) with 0 integrity errors",
     (style) => {
       const doc = readFixtureDoc();
@@ -152,8 +162,124 @@ describe("2. prproj-xml kinetic text (all 5 styles incl. static, centerX/Y ancho
 
       const xml = doc.serialize();
       expect(xml).toContain("<FrameRect>0,0,1920,1080</FrameRect>");
+      expect(xml).not.toContain("NaN");
+      expect(xml).not.toContain("Infinity");
     }
   );
+
+  it("verifies Soft Fade, Smooth Scale, Mask Wipe (Motion Crop Right), and Word Punch keyframe curves cleanly", () => {
+    // 1. Soft Fade: static Position/Scale + 4-keyframe fade-in & fade-out Opacity on 2s clip
+    const docFade = readFixtureDoc();
+    injectKineticTextPhrase(docFade, {
+      sequenceId: SEQ_UID,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      frameTicks: FRAME_TICKS_30,
+      style: "soft-fade",
+      fontPostScript: "BanglaMN-Bold",
+      defaultFontSize: 80,
+      defaultColorHex: "#F4AD00",
+      words: [sampleWords[0]],
+    });
+    const getV2Chain = (d: PrprojDocument) => {
+      const { videoTrackGroup } = d.findSequenceGroups(SEQ_UID);
+      const v2 = d.getVideoTracks(videoTrackGroup)[1].trackEl;
+      const it0 = d.getTrackItemIntervals(v2)[0].itemEl;
+      return d.oid.get(it0.getElementsByTagName("Components")[0]?.getAttribute("ObjectRef") || "")!;
+    };
+    const findComp = (d: PrprojDocument, ch: Element, mn: string) =>
+      Array.from(ch.getElementsByTagName("Component"))
+        .map((c) => d.oid.get(c.getAttribute("ObjectRef") || ""))
+        .find((c) => c && c.getElementsByTagName("MatchName")[0]?.textContent?.trim() === mn);
+
+    const fadeG2 = findComp(docFade, getV2Chain(docFade), "AE.ADBE Geometry2")!;
+    const fadeParams = Array.from(fadeG2.getElementsByTagName("Param")).map((p) =>
+      docFade.oid.get(p.getAttribute("ObjectRef") || "")!
+    );
+    expect(fadeParams[1].getElementsByTagName("Keyframes").length).toBe(0); // Static Position
+    expect(fadeParams[3].getElementsByTagName("Keyframes").length).toBe(0); // Static Scale
+    const fadeOpKfs = fadeParams[8].getElementsByTagName("Keyframes")[0].textContent!.split(";").filter(Boolean);
+    expect(fadeOpKfs).toHaveLength(4);
+    expect(parseFloat(fadeOpKfs[0].split(",")[1])).toBeCloseTo(0, 3);
+    expect(parseFloat(fadeOpKfs[1].split(",")[1])).toBeCloseTo(100, 3);
+    expect(parseFloat(fadeOpKfs[3].split(",")[1])).toBeCloseTo(0, 3);
+
+    // 2. Smooth Scale: monotonic 88 -> 100 with zero bounce overshoot
+    const docScale = readFixtureDoc();
+    injectKineticTextPhrase(docScale, {
+      sequenceId: SEQ_UID,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      frameTicks: FRAME_TICKS_30,
+      style: "smooth-scale",
+      fontPostScript: "BanglaMN-Bold",
+      defaultFontSize: 80,
+      defaultColorHex: "#F4AD00",
+      words: [sampleWords[0]],
+    });
+    const scaleG2 = findComp(docScale, getV2Chain(docScale), "AE.ADBE Geometry2")!;
+    const scaleP3 = docScale.oid.get(scaleG2.getElementsByTagName("Param")[3].getAttribute("ObjectRef") || "")!;
+    const scVals = scaleP3
+      .getElementsByTagName("Keyframes")[0]
+      .textContent!.split(";")
+      .filter(Boolean)
+      .map((t) => parseFloat(t.split(",")[1]));
+    expect(scVals[0]).toBeCloseTo(88, 1);
+    expect(scVals[scVals.length - 1]).toBeCloseTo(100, 1);
+    expect(Math.max(...scVals)).toBeLessThanOrEqual(100.01);
+
+    // 3. Mask Wipe: explicit AE.ADBE Motion (ID=5, DefaultMotion removed, 4 chain refs) animating Crop Right -> 0
+    const docMask = readFixtureDoc();
+    injectKineticTextPhrase(docMask, {
+      sequenceId: SEQ_UID,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      frameTicks: FRAME_TICKS_30,
+      style: "mask-wipe",
+      fontPostScript: "BanglaMN-Bold",
+      defaultFontSize: 80,
+      defaultColorHex: "#F4AD00",
+      words: [sampleWords[0]],
+    });
+    const maskCh = getV2Chain(docMask);
+    expect(maskCh.getElementsByTagName("DefaultMotion").length).toBe(0);
+    expect(maskCh.getElementsByTagName("Component").length).toBe(4);
+    const maskMot = findComp(docMask, maskCh, "AE.ADBE Motion")!;
+    expect(maskMot).toBeTruthy();
+    const cropRightEl = docMask.oid.get(maskMot.getElementsByTagName("Param")[9].getAttribute("ObjectRef") || "")!;
+    const cropVals = cropRightEl
+      .getElementsByTagName("Keyframes")[0]
+      .textContent!.split(";")
+      .filter(Boolean)
+      .map((t) => parseFloat(t.split(",")[1]));
+    expect(cropVals[0]).toBeGreaterThan(55); // Masked to left edge of word at posX=0.35 (~66%)
+    expect(cropVals[cropVals.length - 1]).toBeCloseTo(0, 3); // Released cleanly to 0% after reveal
+    expect(restyleExistingTextClips(docMask, { sequenceId: SEQ_UID, colorHex: "#FFFFFF" }).updatedCount).toBe(1);
+    expect(() => docMask.validateIntegrity()).not.toThrow();
+
+    // 4. Word Punch: fast 120 -> 100 editorial impact settle
+    const docPunch = readFixtureDoc();
+    injectKineticTextPhrase(docPunch, {
+      sequenceId: SEQ_UID,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      frameTicks: FRAME_TICKS_30,
+      style: "word-punch",
+      fontPostScript: "BanglaMN-Bold",
+      defaultFontSize: 80,
+      defaultColorHex: "#F4AD00",
+      words: [sampleWords[0]],
+    });
+    const punchG2 = findComp(docPunch, getV2Chain(docPunch), "AE.ADBE Geometry2")!;
+    const punchP3 = docPunch.oid.get(punchG2.getElementsByTagName("Param")[3].getAttribute("ObjectRef") || "")!;
+    const punchVals = punchP3
+      .getElementsByTagName("Keyframes")[0]
+      .textContent!.split(";")
+      .filter(Boolean)
+      .map((t) => parseFloat(t.split(",")[1]));
+    expect(punchVals[0]).toBeCloseTo(120, 1);
+    expect(punchVals[punchVals.length - 1]).toBeCloseTo(100, 1);
+  });
 
   it("produces zero Geometry2 animation keyframes (IsTimeVarying=false, Opacity 100, Shutter 0) for 'static' style", () => {
     const doc = readFixtureDoc();

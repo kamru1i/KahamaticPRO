@@ -14,11 +14,11 @@
    - **Base-Scale Aware Zoom + Stay-Zoomed Pan**: Reads your clip's actual Effect Controls base scale, prevents no-op zooms, supports **Multi-Stop Pan Paths** inside `I..O` as well as live **Slide Here (Stay Zoomed)** at the playhead, and preserves `AE.ADBE Crop` edges cleanly.
    - **Auto Track**: Detects Red Pen / Active Ink or Slide Motion deltas via `vImage` NEON and generates smooth Hermite camera pans/zooms.
 3. **Text on I/O or Playhead (`Text` tab)**
-   - Mark **In (`I`)** and **Out (`O`)** — or insert directly at the **Playhead** with configurable default duration (`4s`) — type any Bangla or English phrase (`|` for custom splits, `Cmd+Enter` to insert), choose **Static (No FX)** or 4 kinetic styles (`Clean Rise`, `Pop Bounce`, `Slide Whip`, `Kinetic Stack`), and pick **Word**, **Chunk**, or **Card** mode with **Auto Empty-Space** frame scanning or a `3×3` placement grid.
+   - Mark **In (`I`)** and **Out (`O`)** — or insert directly at the **Playhead** with configurable default duration (`4s`) — type any Bangla or English phrase (`|` for custom splits, `Cmd+Enter` to insert), choose **Static (No FX)** or 8 animation styles (`Soft Fade`, `Smooth Scale`, `Mask Wipe`, `Word Punch`, `Clean Rise`, `Pop Bounce`, `Slide Whip`, `Kinetic Stack`), and pick **Word**, **Chunk**, or **Card** mode with **Auto Empty-Space** frame scanning or a `3×3` placement grid.
 4. **Subtitles (`Subtitles` tab)**
    - **Auto Transcription (`gemini-3.5-transcribe`)**: Extracts timeline audio chunks via Apple `vDSP` (`Full` or `In / Out` scope) and transcribes Bangla, English, or Auto code-switching with native word-level timestamps (`VERBATIM`).
    - **Instant Cancel**: Cancel in-flight transcription anytime (`Cancel Transcribe` / footer `Cancel`), immediately stopping the native helper and HTTPS request.
-   - **Subtitles (`Cue` / `Word` modes)**: Applies native Premiere Pro Essential Graphics text layers with CoreText Bangla & Latin shaping, `Static` or 4 animation styles, BanglaMN tofu guard (`Fix এ`), `.SRT`/`.TXT` export, and in-place **Restyle Applied Text** (`Font / Size / Color`).
+   - **Subtitles (`Cue` / `Word` modes)**: Applies native Premiere Pro Essential Graphics text layers with CoreText Bangla & Latin shaping, `Static` or 8 animation styles, BanglaMN tofu guard (`Fix এ`), `.SRT`/`.TXT` export, and in-place **Restyle Applied Text** (`Font / Size / Color`).
 5. **Pro Timeline Utilities**
    - **Persistent Undo / Redo**: Per-project pre-edit `.prproj` snapshot stack (`~/.kahamatic-pro/history`) with one-click revert/restore.
    - **1-Click Clear I/O**: Clear Sequence In & Out points directly from the sequence strip.

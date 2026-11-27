@@ -29,6 +29,8 @@ export interface PremiereTemplates {
     componentChain: string;
     geom2: string;
     geom2Params: string[];
+    motion?: string;
+    motionParams?: string[];
     dropShadow: string;
     dropShadowParams: string[];
     textComp: string;
@@ -835,6 +837,111 @@ export function injectKineticTextPhrase(
         } else if (pidx === 10) {
           doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
         }
+      } else if (opts.style === "soft-fade") {
+        const centerStr = `-91445760000000000,${cx}:${cy},0,0,0,0,0,0,5,4,0,0,0,0`;
+        const fadeInEnd = SYNTHETIC_ORIGIN + clampAnimTicks(12);
+        if (pidx === 0 || pidx === 1) {
+          doc.setParamStatic(pe, centerStr);
+        } else if (pidx === 3) {
+          doc.setParamStatic(pe, "-91445760000000000,100.,0,0,0,0,0,0");
+        } else if (pidx === 5) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        } else if (pidx === 8) {
+          const hasFadeOut = durTicks >= 22n * opts.frameTicks;
+          if (hasFadeOut) {
+            const fadeOutEnd = SYNTHETIC_ORIGIN + durTicks;
+            const fadeOutStart = fadeOutEnd - 7n * opts.frameTicks;
+            doc.setParamTimeVarying(
+              pe,
+              `${SYNTHETIC_ORIGIN},0.,5,0,0,0.16666666666666666,0,0.75;` +
+                `${fadeInEnd},100.,5,0,0,0.75,0,0.16666666666666666;` +
+                `${fadeOutStart},100.,5,0,0,0.16666666666666666,0,0.7;` +
+                `${fadeOutEnd},0.,5,0,0,0.7,0,0.16666666666666666;`
+            );
+          } else {
+            doc.setParamTimeVarying(
+              pe,
+              `${SYNTHETIC_ORIGIN},0.,5,0,0,0.16666666666666666,0,0.75;` +
+                `${fadeInEnd},100.,5,0,0,0.75,0,0.16666666666666666;`
+            );
+          }
+        } else if (pidx === 10) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        }
+      } else if (opts.style === "smooth-scale") {
+        const centerStr = `-91445760000000000,${cx}:${cy},0,0,0,0,0,0,5,4,0,0,0,0`;
+        const scaleTicks = clampAnimTicks(12);
+        const fadeEnd = SYNTHETIC_ORIGIN + clampAnimTicks(8);
+        if (pidx === 0 || pidx === 1) {
+          doc.setParamStatic(pe, centerStr);
+        } else if (pidx === 3) {
+          const times: bigint[] = [];
+          const vals: number[] = [];
+          for (let s = 0; s <= 8; s++) {
+            const u = s / 8;
+            const ease = 1 - Math.pow(1 - u, 3);
+            times.push(SYNTHETIC_ORIGIN + (scaleTicks * BigInt(s)) / 8n);
+            vals.push(88 + 12 * ease);
+          }
+          doc.setParamTimeVarying(pe, build8StepScalarKf(times, vals));
+        } else if (pidx === 5) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        } else if (pidx === 8) {
+          doc.setParamTimeVarying(
+            pe,
+            `${SYNTHETIC_ORIGIN},0.,5,0,0,0.16666666666666666,0,0.72;` +
+              `${fadeEnd},100.,5,0,0,0.78,0,0.16666666666666666;`
+          );
+        } else if (pidx === 10) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        }
+      } else if (opts.style === "mask-wipe") {
+        const centerStr = `-91445760000000000,${cx}:${cy},0,0,0,0,0,0,5,4,0,0,0,0`;
+        const guardFadeTicks = durTicks > 3n * opts.frameTicks ? 2n * opts.frameTicks : opts.frameTicks;
+        const guardFadeEnd = SYNTHETIC_ORIGIN + (guardFadeTicks >= 1n ? guardFadeTicks : 1n);
+        if (pidx === 0 || pidx === 1) {
+          doc.setParamStatic(pe, centerStr);
+        } else if (pidx === 3) {
+          doc.setParamStatic(pe, "-91445760000000000,100.,0,0,0,0,0,0");
+        } else if (pidx === 5) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        } else if (pidx === 8) {
+          doc.setParamTimeVarying(
+            pe,
+            `${SYNTHETIC_ORIGIN},0.,0,0,0,0.16666666666666666,300,0.16666666666666666;` +
+              `${guardFadeEnd},100.,0,0,300,0.16666666666666666,0,0.16666666666666666;`
+          );
+        } else if (pidx === 10) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        }
+      } else if (opts.style === "word-punch") {
+        const centerStr = `-91445760000000000,${cx}:${cy},0,0,0,0,0,0,5,4,0,0,0,0`;
+        const punchTicks = clampAnimTicks(6);
+        const snapTicks = durTicks > 3n * opts.frameTicks ? 2n * opts.frameTicks : opts.frameTicks;
+        const snapEnd = SYNTHETIC_ORIGIN + (snapTicks >= 1n ? snapTicks : 1n);
+        if (pidx === 0 || pidx === 1) {
+          doc.setParamStatic(pe, centerStr);
+        } else if (pidx === 3) {
+          const times: bigint[] = [];
+          const vals: number[] = [];
+          for (let s = 0; s <= 6; s++) {
+            const u = s / 6;
+            const ease = 1 - Math.pow(1 - u, 4);
+            times.push(SYNTHETIC_ORIGIN + (punchTicks * BigInt(s)) / 6n);
+            vals.push(120 - 20 * ease);
+          }
+          doc.setParamTimeVarying(pe, build8StepScalarKf(times, vals));
+        } else if (pidx === 5) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        } else if (pidx === 8) {
+          doc.setParamTimeVarying(
+            pe,
+            `${SYNTHETIC_ORIGIN},0.,0,0,0,0.16666666666666666,500,0.16666666666666666;` +
+              `${snapEnd},100.,0,0,500,0.16666666666666666,0,0.16666666666666666;`
+          );
+        } else if (pidx === 10) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        }
       } else if (opts.style === "clean-rise") {
         const riseTicks = clampAnimTicks(14);
         const riseEnd = SYNTHETIC_ORIGIN + riseTicks;
@@ -954,7 +1061,7 @@ export function injectKineticTextPhrase(
       tcParamEls.push(pe);
     }
 
-    // 4. ComponentChain + Synthetic Media + SubClip + TrackItem
+    // 4. ComponentChain (+ explicit native AE.ADBE Motion Crop Right for mask-wipe) + Synthetic Media + SubClip + TrackItem
     const chEl = doc.importXml(txtT.componentChain);
     const chOid = doc.allocOid();
     chEl.setAttribute("ObjectID", chOid);
@@ -962,6 +1069,68 @@ export function injectKineticTextPhrase(
     chComps[0].setAttribute("ObjectRef", g2Oid);
     chComps[1].setAttribute("ObjectRef", dsOid);
     chComps[2].setAttribute("ObjectRef", tcOid);
+
+    const extraMotionEls: Element[] = [];
+    if (opts.style === "mask-wipe" && txtT.motion && Array.isArray(txtT.motionParams) && txtT.motionParams.length >= 11) {
+      const motEl = doc.importXml(txtT.motion);
+      const motOid = doc.allocOid();
+      motEl.setAttribute("ObjectID", motOid);
+      const motRefNodes = motEl.getElementsByTagName("Param");
+      const motParamEls: Element[] = [];
+
+      const leftNorm = Math.max(0, Math.min(0.96, w.posX - 0.012));
+      const widthNorm = Math.max(0.06, (w.widthPx + 24) / Math.max(320, opts.frameWidth));
+      const rightNorm = Math.min(1, leftNorm + widthNorm);
+      const startCropRight = Math.max(2, Math.min(99.5, (1 - leftNorm) * 100));
+      const endCropRight = Math.max(0, Math.min(startCropRight - 1, (1 - rightNorm) * 100));
+      const wipeTicks = clampAnimTicks(11);
+
+      for (let pidx = 0; pidx < txtT.motionParams.length; pidx++) {
+        const pe = doc.importXml(txtT.motionParams[pidx]);
+        const pOid = doc.allocOid();
+        pe.setAttribute("ObjectID", pOid);
+        motRefNodes[pidx].setAttribute("ObjectRef", pOid);
+
+        if (pidx === 9) {
+          // Crop Right: glides cleanly from left edge of text to right edge, then releases to 0%
+          const times: bigint[] = [];
+          const vals: number[] = [];
+          for (let s = 0; s <= 8; s++) {
+            const u = s / 8;
+            const ease = 1 - Math.pow(1 - u, 3);
+            times.push(SYNTHETIC_ORIGIN + (wipeTicks * BigInt(s)) / 8n);
+            vals.push(startCropRight + (endCropRight - startCropRight) * ease);
+          }
+          const releaseTick = SYNTHETIC_ORIGIN + wipeTicks + opts.frameTicks;
+          if (endCropRight > 0.05 && releaseTick <= SYNTHETIC_ORIGIN + durTicks) {
+            times.push(releaseTick);
+            vals.push(0);
+          } else {
+            vals[vals.length - 1] = 0;
+          }
+          doc.setParamTimeVarying(pe, build8StepScalarKf(times, vals));
+        }
+        motParamEls.push(pe);
+      }
+
+      const defMot = childElements(chEl, "DefaultMotion")[0];
+      if (defMot && defMot.parentNode) defMot.parentNode.removeChild(defMot);
+      const defMotId = childElements(chEl, "DefaultMotionComponentID")[0];
+      if (defMotId && defMotId.parentNode) defMotId.parentNode.removeChild(defMotId);
+
+      const compsContainer = findByPath(chEl, "ComponentChain", "Components") || findFirstDescendant(chEl, "Components");
+      if (compsContainer) {
+        const existingComps = childElements(compsContainer, "Component");
+        const motCompRef = doc.createEl("Component");
+        motCompRef.setAttribute("Index", "0");
+        motCompRef.setAttribute("ObjectRef", motOid);
+        compsContainer.insertBefore(motCompRef, existingComps[0] || null);
+        for (let ci = 0; ci < existingComps.length; ci++) {
+          existingComps[ci].setAttribute("Index", String(ci + 1));
+        }
+      }
+      extraMotionEls.push(motEl, ...motParamEls);
+    }
 
     const vsEl = doc.importXml(txtT.videoStream);
     const vsOid = doc.allocOid();
@@ -1063,6 +1232,7 @@ export function injectKineticTextPhrase(
     const added: Element[] = [
       itEl,
       chEl,
+      ...extraMotionEls,
       g2El,
       ...g2ParamEls,
       dsEl,

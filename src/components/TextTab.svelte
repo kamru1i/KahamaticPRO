@@ -46,6 +46,10 @@
 
   const STYLES: Array<{ id: KineticStyle; title: string; badge?: string }> = [
     { id: "static", title: "Static", badge: "No FX" },
+    { id: "soft-fade", title: "Soft Fade" },
+    { id: "smooth-scale", title: "Smooth Scale" },
+    { id: "mask-wipe", title: "Mask Wipe" },
+    { id: "word-punch", title: "Word Punch" },
     { id: "clean-rise", title: "Clean Rise" },
     { id: "pop-bounce", title: "Pop Bounce" },
     { id: "slide-whip", title: "Slide Whip" },
