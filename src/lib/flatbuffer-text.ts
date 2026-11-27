@@ -1,4 +1,5 @@
 const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder("utf-8");
 
 export function hexToBytes(hex: string): Uint8Array {
   const clean = hex.trim();
@@ -101,4 +102,47 @@ export function buildTextFlatBuffer(
   out.set(wordUtf8, wordLenOff + 4);
 
   return out;
+}
+
+export interface DecodedTextFlatBuffer {
+  word: string;
+  fontPostScript: string;
+  fontSize: number;
+  colorHex: string;
+}
+
+/**
+ * Decodes word text, PostScript font name, font size, and RGB hex color
+ * from an Adobe Premiere Pro AE.ADBE Text FlatBuffer payload.
+ */
+export function decodeTextFlatBuffer(bytes: Uint8Array): DecodedTextFlatBuffer | null {
+  if (bytes.length < 356) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // Check Adobe FlatBuffer magic marker 0x11223344 at offset 8
+  if (view.getUint32(8, true) !== 0x11223344) return null;
+
+  const fontLen = view.getUint32(176, true);
+  if (fontLen === 0 || fontLen > 160 || 180 + fontLen >= bytes.length) return null;
+  const fontPostScript = utf8Dec.decode(bytes.subarray(180, 180 + fontLen)).trim();
+  if (!fontPostScript) return null;
+
+  const fontPadLen = Math.floor((fontLen + 4) / 4) * 4;
+  const blockStart = 180 + fontPadLen;
+  const wordLenOff = 332 + fontPadLen;
+  if (wordLenOff + 4 > bytes.length) return null;
+
+  const fontSize = view.getFloat32(blockStart + 108, true);
+  if (!Number.isFinite(fontSize) || fontSize <= 0 || fontSize > 1000) return null;
+
+  const r = bytes[blockStart + 149];
+  const g = bytes[blockStart + 150];
+  const b = bytes[blockStart + 151];
+  const hex2 = (n: number) => n.toString(16).padStart(2, "0").toUpperCase();
+  const colorHex = `#${hex2(r)}${hex2(g)}${hex2(b)}`;
+
+  const wordLen = view.getUint32(wordLenOff, true);
+  if (wordLen > 65536 || wordLenOff + 4 + wordLen > bytes.length) return null;
+  const word = utf8Dec.decode(bytes.subarray(wordLenOff + 4, wordLenOff + 4 + wordLen));
+
+  return { word, fontPostScript, fontSize, colorHex };
 }

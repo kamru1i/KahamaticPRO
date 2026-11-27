@@ -1,11 +1,55 @@
 export type KineticStyle = "clean-rise" | "pop-bounce" | "kinetic-stack" | "slide-whip";
-export type CornerChoice = "AUTO" | "BR" | "TL" | "TR" | "BL";
+export type TextChunkMode = "word" | "chunk" | "card";
+export type SubtitleDisplayMode = "cue" | "word";
+export type SubtitleLanguage = "bn" | "en" | "banglish" | "auto";
+export type SubtitleScope = "full" | "io";
 export type GridPosition = "auto" | "TL" | "TC" | "TR" | "ML" | "MC" | "MR" | "BL" | "BC" | "BR";
 export type CutMode = "ai" | "silence";
 export type LanguageHint = "bn" | "en" | "auto";
 export type PacingPreset = "natural" | "tight" | "custom";
 export type AutoTrackMode = "red-pen" | "motion";
 export type EaseStyle = "smooth" | "snappy";
+export type CameraFocusSource = "anchor" | "pad";
+export type EaseDirection = "in" | "out" | "inout";
+export type FlowEaseScope = "all" | "io" | "playhead";
+
+export interface FlowCurveSpec {
+  kind: "linear" | "bezier" | "hold" | "bounce" | "elastic";
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  direction?: EaseDirection;
+  label?: string;
+}
+
+export interface ClipKeyframedParamInfo {
+  componentMatchName: string;
+  componentName: string;
+  paramName: string;
+  paramIndex: number;
+  keyframeCount: number;
+}
+
+export interface SelectedClipKeyframesInfo {
+  trackNum: number;
+  startTicks: string;
+  endTicks: string;
+  name: string;
+  params: ClipKeyframedParamInfo[];
+}
+
+export interface SelectedClipsKeyframesResult {
+  ok: boolean;
+  usedPlayheadFallback: boolean;
+  clips: SelectedClipKeyframesInfo[];
+}
+
+export interface FontOption {
+  postScript: string;
+  displayName: string;
+  isBangla?: boolean;
+}
 
 export interface CutPresetConfig {
   mode: CutMode;
@@ -19,6 +63,7 @@ export interface CutPresetConfig {
 
 export interface TextPresetConfig {
   style: KineticStyle;
+  chunkMode?: TextChunkMode;
   fontPostScript: string;
   fontSize: number;
   colorHex: string;
@@ -32,13 +77,22 @@ export interface CameraPresetConfig {
   transitionSec: number;
   autoTrackMode: AutoTrackMode;
   defaultEase: EaseStyle;
+  focusSource?: CameraFocusSource;
 }
 
-export interface BadgePresetConfig {
-  cornerMode: CornerChoice;
-  scalePct: number;
-  opacityPct: number;
-  marginNorm: number;
+export interface SubtitlePresetConfig {
+  language: SubtitleLanguage;
+  scope: SubtitleScope;
+  maxWordsPerCue: number;
+  displayMode: SubtitleDisplayMode;
+  style: KineticStyle;
+  fontPostScript: string;
+  fontSize: number;
+  colorHex: string;
+  accentColorHex: string;
+  positionMode: GridPosition;
+  lineGap: number;
+  wordSpacingPx: number;
 }
 
 export interface PresetProfile {
@@ -48,7 +102,7 @@ export interface PresetProfile {
   cut: CutPresetConfig;
   text: TextPresetConfig;
   camera: CameraPresetConfig;
-  badge: BadgePresetConfig;
+  subtitle?: SubtitlePresetConfig;
 }
 
 export interface KahamaticSettings {
@@ -58,7 +112,6 @@ export interface KahamaticSettings {
   githubToken: string;
   activePresetId: string;
   customPresets: PresetProfile[];
-  badgeImagePath: string;
 }
 
 export interface V1ClipInfo {
@@ -75,6 +128,30 @@ export interface V1ClipInfo {
   outSec: number;
 }
 
+export interface TransitionSpan {
+  startTicks: number;
+  endTicks: number;
+  name?: string;
+}
+
+export interface ActiveAnchorInfo {
+  x: number;
+  y: number;
+  posX: number;
+  posY: number;
+  scale: number;
+  baseScale?: number;
+  isTimeVarying?: boolean;
+}
+
+export interface CameraPanStop {
+  id: string;
+  tlSec: number;
+  targetNormX: number;
+  targetNormY: number;
+  scalePct?: number;
+}
+
 export interface ProjectContext {
   ok: boolean;
   error?: string;
@@ -86,6 +163,8 @@ export interface ProjectContext {
   frameWidth: number;
   frameHeight: number;
   fps: number;
+  fpsExact?: number;
+  isDropFrame?: boolean;
   frameTicks: string;
   seqEndTicks: string;
   inTicks: string | null;
@@ -98,6 +177,8 @@ export interface ProjectContext {
   audioTrackCount: number;
   v1ClipCount?: number;
   v1Clips: V1ClipInfo[];
+  v1Transitions?: TransitionSpan[];
+  activeAnchor?: ActiveAnchorInfo | null;
 }
 
 export interface AudioPackManifestItem {
@@ -149,6 +230,8 @@ export interface Phase1CutPlanItem {
 export interface Phase1CutPlan {
   sequenceId: string;
   fps: number;
+  fpsExact?: number;
+  isDropFrame?: boolean;
   razor_frames: number[];
   clips: Phase1CutPlanItem[];
 }
@@ -159,6 +242,9 @@ export interface AlignedWordBox {
   endSec: number;
   posX: number;
   posY: number;
+  centerX?: number;
+  centerY?: number;
+  lineIdx?: number;
   fontSize?: number;
   colorHex?: string;
   widthPx: number;
@@ -168,20 +254,68 @@ export interface AlignedWordBox {
 export interface CameraSegmentSpec {
   tlFrame: number;
   useClipBase?: boolean;
+  usePremiereAnchor?: boolean;
   scale?: number;
   posX?: number;
   posY?: number;
+  targetViewportX?: number;
+  targetViewportY?: number;
+  targetSrcX?: number;
+  targetSrcY?: number;
 }
 
 export interface CameraClipMove {
   clipIdx: number;
   segments: CameraSegmentSpec[];
+  mergeExisting?: boolean;
 }
 
-export interface BadgeSegmentSpec {
-  startTicks: number;
-  endTicks: number;
-  corner: "BR" | "TL" | "TR" | "BL";
-  posX: number;
-  posY: number;
+export interface SubtitleWordTiming {
+  word: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface SubtitleCue {
+  id: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+  words?: SubtitleWordTiming[];
+}
+
+export interface HistoryEntrySummary {
+  id: string;
+  label: string;
+  createdAt: string;
+}
+
+export interface ProjectHistoryStatus {
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  nextUndoLabel: string | null;
+  nextRedoLabel: string | null;
+  undoEntries: HistoryEntrySummary[];
+}
+
+export interface TranscriptVoicedSpan {
+  local_start: number;
+  local_end: number;
+}
+
+export interface TranscriptChunkOut {
+  chunk_idx: number;
+  m4a_path: string;
+  tl_start_sec: number;
+  tl_end_sec: number;
+  dur_sec: number;
+  voiced_spans: TranscriptVoicedSpan[];
+}
+
+export interface ExtractTranscriptChunksResult {
+  chunks: TranscriptChunkOut[];
+  scope_start_sec: number;
+  scope_end_sec: number;
 }

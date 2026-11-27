@@ -1,3 +1,5 @@
+import type { ZodType } from "zod";
+
 declare global {
   interface Window {
     __adobe_cep__?: {
@@ -101,12 +103,7 @@ let hostJsxBootstrapped = false;
 
 async function ensureHostScriptLoaded(forceReload = false): Promise<void> {
   if (!forceReload && hostJsxBootstrapped) {
-    try {
-      const kind = await evalJsx("typeof $._Kahamatic");
-      if (kind.trim() === "object") return;
-    } catch {
-      // Fall through and explicitly reload hostscript.jsx
-    }
+    return;
   }
   const path = nodeRequire<typeof import("node:path")>("path");
   const jsxPath = path.join(getExtensionRoot(), "jsx", "hostscript.jsx").replace(/\\/g, "/");
@@ -147,15 +144,42 @@ export async function callHostFn<T = any>(fnName: string, ...args: unknown[]): P
   }
 }
 
+export function createAbortError(message = "Operation cancelled"): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; message?: string };
+  return e.name === "AbortError" || /cancelled|aborted/i.test(String(e.message || ""));
+}
+
+export interface SpawnHelperOptions<T> {
+  onProgress?: (msg: string) => void;
+  timeoutMs?: number;
+  schema?: ZodType<T>;
+  signal?: AbortSignal;
+}
+
 export function spawnHelper<T = any>(
   command: string,
   inputPayload: unknown,
-  onProgress?: (msg: string) => void
+  progressOrOpts?: ((msg: string) => void) | SpawnHelperOptions<T>
 ): Promise<T> {
+  const opts: SpawnHelperOptions<T> =
+    typeof progressOrOpts === "function" ? { onProgress: progressOrOpts } : progressOrOpts || {};
+  if (opts.signal?.aborted) {
+    return Promise.reject(createAbortError(`Helper '${command}' cancelled`));
+  }
+
   const fs = nodeRequire<typeof import("node:fs")>("fs");
   const os = nodeRequire<typeof import("node:os")>("os");
   const path = nodeRequire<typeof import("node:path")>("path");
   const cp = nodeRequire<typeof import("node:child_process")>("child_process");
+
+  const timeoutMs = opts.timeoutMs ?? (command === "list-fonts" ? 15000 : 180000);
 
   const bin = getHelperBinaryPath();
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -166,17 +190,65 @@ export function spawnHelper<T = any>(
   fs.writeFileSync(inPath, JSON.stringify(inputPayload), "utf8");
 
   return new Promise((resolve, reject) => {
+    let settled = false;
     const child = cp.spawn(bin, [command, inPath, outPath], {
       env: process.env,
     });
     let stderr = "";
     let stdout = "";
+
+    const cleanupFiles = () => {
+      try {
+        fs.rmSync(inPath, { force: true });
+        fs.rmSync(outPath, { force: true });
+      } catch {
+        // ignore
+      }
+    };
+
+    const detachAbort = () => {
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      detachAbort();
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      cleanupFiles();
+      reject(createAbortError(`Helper '${command}' cancelled`));
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      detachAbort();
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      cleanupFiles();
+      reject(new Error(`Helper '${command}' timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+
     child.stdout?.on("data", (chunk: Buffer) => {
       const s = chunk.toString("utf8");
       stdout += s;
-      if (onProgress) {
+      if (opts.onProgress) {
         for (const line of s.split(/\r?\n/)) {
-          if (line.trim()) onProgress(line.trim());
+          if (line.trim()) opts.onProgress(line.trim());
         }
       }
     });
@@ -184,31 +256,43 @@ export function spawnHelper<T = any>(
       stderr += chunk.toString("utf8");
     });
     child.on("error", (err) => {
-      try {
-        fs.rmSync(inPath, { force: true });
-        fs.rmSync(outPath, { force: true });
-      } catch {
-        // ignore
-      }
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      detachAbort();
+      cleanupFiles();
       reject(err);
     });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      detachAbort();
       try {
         if (code !== 0) {
           reject(new Error(`Helper '${command}' exited with ${code}: ${stderr || stdout}`));
           return;
         }
         const raw = fs.readFileSync(outPath, "utf8");
-        resolve(JSON.parse(raw) as T);
+        const parsed = JSON.parse(raw);
+        if (opts.schema) {
+          const checked = opts.schema.safeParse(parsed);
+          if (!checked.success) {
+            reject(
+              new Error(
+                `Helper '${command}' returned invalid output schema: ${checked.error.issues[0]?.message || "unknown"}`
+              )
+            );
+            return;
+          }
+          resolve(checked.data);
+          return;
+        }
+        resolve(parsed as T);
       } catch (e: any) {
         reject(new Error(`Failed to read helper output for '${command}': ${e?.message || e}`));
       } finally {
-        try {
-          fs.rmSync(inPath, { force: true });
-          fs.rmSync(outPath, { force: true });
-        } catch {
-          // ignore
-        }
+        cleanupFiles();
       }
     });
   });
@@ -242,7 +326,7 @@ export function readSystemClipboardText(): string {
       if (isMacHost()) {
         return cp.execFileSync("/usr/bin/pbpaste", { encoding: "utf8", env });
       }
-      if (process.platform === "win32") {
+      if (typeof process !== "undefined" && process.platform === "win32") {
         return cp.execFileSync("powershell.exe", ["-NoProfile", "-Command", "Get-Clipboard -Raw"], {
           encoding: "utf8",
           env,
@@ -262,6 +346,12 @@ export function writeSystemClipboardText(text: string): void {
     const env = { ...process.env, LANG: process.env.LANG || "en_US.UTF-8", LC_ALL: "en_US.UTF-8" };
     if (isMacHost()) {
       cp.execFileSync("/usr/bin/pbcopy", { input: text, env });
+    } else if (typeof process !== "undefined" && process.platform === "win32") {
+      cp.execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-Command", "$raw = [Console]::In.ReadToEnd(); Set-Clipboard -Value $raw"],
+        { input: text, encoding: "utf8", env }
+      );
     }
   } catch {
     // ignore

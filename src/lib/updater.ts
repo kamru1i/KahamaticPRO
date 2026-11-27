@@ -125,6 +125,9 @@ export async function checkForUpdates(githubRepo: string, githubToken = ""): Pro
 }
 
 export async function installSelfUpdate(downloadUrl: string, githubToken = ""): Promise<void> {
+  if (typeof process !== "undefined" && process.platform !== "darwin") {
+    throw new Error("In-app auto-update requires macOS (/usr/bin/ditto). Use 'npm run deploy:mac' from Windows.");
+  }
   const fs = nodeRequire<typeof import("node:fs")>("fs");
   const os = nodeRequire<typeof import("node:os")>("os");
   const path = nodeRequire<typeof import("node:path")>("path");
@@ -140,6 +143,9 @@ export async function installSelfUpdate(downloadUrl: string, githubToken = ""): 
       downloadUrl.includes("api.github.com") ? "application/octet-stream" : "*/*"
     );
     const zipBuf = await httpsGetBuffer(downloadUrl, headers);
+    if (zipBuf.length < 1024 || zipBuf[0] !== 0x50 || zipBuf[1] !== 0x4b) {
+      throw new Error(`Downloaded update package is invalid (${zipBuf.length} bytes).`);
+    }
     fs.writeFileSync(zipPath, zipBuf);
     fs.mkdirSync(unpackDir, { recursive: true });
 

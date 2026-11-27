@@ -27,7 +27,7 @@ function main() {
   console.log(`[1/4] Verifying SSH connectivity to ${MAC_HOST}...`);
   runOrThrow("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", MAC_HOST, "echo SSH_OK"]);
 
-  console.log("[2/4] Archiving & streaming dist-cep/ over SSH (tar | ssh)...");
+  console.log("[2/4] Archiving & streaming dist-cep/ over SSH (preserving existing helper binary)...");
   const tarRes = spawnSync("tar", ["-cf", "-", "-C", DIST_CEP, "."], {
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -40,7 +40,16 @@ function main() {
     "ssh",
     [
       MAC_HOST,
-      'OLD_EXT="$HOME/Library/Application Support/Adobe/CEP/extensions/com.kahamatik.pro" && EXT="$HOME/Library/Application Support/Adobe/CEP/extensions/com.kahamatic.pro" && rm -rf "$OLD_EXT" "$EXT" && mkdir -p "$EXT/bin" "$EXT/native" && tar -xf - -C "$EXT"',
+      [
+        'OLD_EXT="$HOME/Library/Application Support/Adobe/CEP/extensions/com.kahamatik.pro"',
+        'EXT="$HOME/Library/Application Support/Adobe/CEP/extensions/com.kahamatic.pro"',
+        'PREV_BIN="/tmp/_kahamatic_prev_helper_$$"',
+        'if [ -x "$EXT/bin/kahamatic-helper" ]; then cp -p "$EXT/bin/kahamatic-helper" "$PREV_BIN"; fi',
+        'rm -rf "$OLD_EXT" "$EXT"',
+        'mkdir -p "$EXT/bin" "$EXT/native"',
+        'tar -xf - -C "$EXT"',
+        'if [ -f "$PREV_BIN" ] && [ ! -x "$EXT/bin/kahamatic-helper" ]; then mv "$PREV_BIN" "$EXT/bin/kahamatic-helper"; else rm -f "$PREV_BIN"; fi',
+      ].join(" && "),
     ],
     {
       input: tarRes.stdout,
@@ -62,22 +71,35 @@ function main() {
     }
   );
 
-  console.log("[4/4] Enabling CSXS PlayerDebugMode, compiling swiftc -O, signing, and verifying...");
-  runOrThrow("ssh", [
-    MAC_HOST,
-    [
-      'EXT="$HOME/Library/Application Support/Adobe/CEP/extensions/com.kahamatic.pro"',
-      'for v in 9 10 11 12 13 14; do defaults write com.adobe.CSXS.$v PlayerDebugMode 1 >/dev/null 2>&1 || true; done',
-      'swiftc -O "$EXT/native/KahamaticHelper.swift" -o "$EXT/bin/kahamatic-helper"',
-      'chmod 755 "$EXT/bin/kahamatic-helper"',
-      'xattr -c "$EXT/bin/kahamatic-helper" || true',
-      'codesign --force --sign - "$EXT/bin/kahamatic-helper"',
-      '"$EXT/bin/kahamatic-helper" list-fonts /tmp/_kahamatic_deploy_check.json',
-      "rm -f /tmp/_kahamatic_deploy_check.json",
-    ].join(" && "),
-  ]);
+  console.log("[4/4] Enabling CSXS PlayerDebugMode, compiling/verifying native helper...");
+  const remoteFinalize = [
+    'set -e',
+    'EXT="$HOME/Library/Application Support/Adobe/CEP/extensions/com.kahamatic.pro"',
+    'for v in 9 10 11 12 13 14; do defaults write com.adobe.CSXS.$v PlayerDebugMode 1 >/dev/null 2>&1 || true; done',
+    'if xcode-select -p >/dev/null 2>&1 && xcrun --find swiftc >/dev/null 2>&1; then',
+    '  echo "Compiling native/KahamaticHelper.swift with swiftc -O..."',
+    '  TMP_BIN="/tmp/_kahamatic_new_helper_$$"',
+    '  swiftc -O "$EXT/native/KahamaticHelper.swift" -o "$TMP_BIN"',
+    '  chmod 755 "$TMP_BIN"',
+    '  xattr -c "$TMP_BIN" || true',
+    '  codesign --force --sign - "$TMP_BIN"',
+    '  mv -f "$TMP_BIN" "$EXT/bin/kahamatic-helper"',
+    'elif [ -x "$EXT/bin/kahamatic-helper" ]; then',
+    '  echo "NOTE: Xcode Command Line Tools (swiftc) not installed on Mac; preserved existing compiled bin/kahamatic-helper."',
+    'else',
+    '  echo "ERROR: Neither Xcode CLT (swiftc) nor a precompiled bin/kahamatic-helper is available on Mac." >&2',
+    '  exit 1',
+    'fi',
+    '"$EXT/bin/kahamatic-helper" list-fonts /tmp/_kahamatic_deploy_check.json',
+    'rm -f /tmp/_kahamatic_deploy_check.json',
+  ].join("\n");
 
-  // Reload open KahamaticPRO CEP panel automatically via DevTools port 8947 if running
+  runOrThrow("ssh", [MAC_HOST, "bash -s"], {
+    input: Buffer.from(remoteFinalize, "utf8"),
+    stdio: ["pipe", "inherit", "inherit"],
+  });
+
+  // Reload open KahamaticPRO CEP panel automatically via DevTools port 8947 if python3 works on Mac
   const reloadPy = [
     "import json, urllib.request, socket, base64, struct",
     "try:",
@@ -101,7 +123,14 @@ function main() {
     "except Exception:",
     "    pass",
   ].join("\n");
-  spawnSync("ssh", [MAC_HOST, "python3 -"], { input: reloadPy, stdio: ["pipe", "inherit", "inherit"] });
+  spawnSync(
+    "ssh",
+    [
+      MAC_HOST,
+      'PY=$( [ -x /opt/homebrew/bin/python3 ] && echo /opt/homebrew/bin/python3 || (xcode-select -p >/dev/null 2>&1 && command -v python3) || true ); if [ -n "$PY" ]; then "$PY" -; fi',
+    ],
+    { input: reloadPy, stdio: ["pipe", "inherit", "inherit"] }
+  );
 
   console.log("Deployed KahamaticPRO to Mac successfully! Re-open Window > Extensions > KahamaticPRO in Premiere Pro.");
 }

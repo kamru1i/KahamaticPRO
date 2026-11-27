@@ -1,21 +1,50 @@
 <script lang="ts">
-  import type { AutoTrackMode, CameraPresetConfig, EaseStyle, ProjectContext } from "../lib/types";
+  import {
+    Camera,
+    ChevronDown,
+    ChevronRight,
+    Move,
+    Plus,
+    RotateCcw,
+    Trash2,
+    X,
+  } from "@lucide/svelte";
+  import type {
+    AutoTrackMode,
+    CameraFocusSource,
+    CameraPanStop,
+    CameraPresetConfig,
+    EaseStyle,
+    ProjectContext,
+  } from "../lib/types";
 
   interface Props {
     ctx: ProjectContext | null;
     cameraConfig: CameraPresetConfig;
     busy: boolean;
     onChangeConfig: (next: CameraPresetConfig) => void;
-    onRefreshContext: () => Promise<void>;
+    onCaptureFrame: () => Promise<string>;
+    onSetAnchorPoint: (vpX: number, vpY: number) => Promise<boolean>;
     onRunManualZoom: (
       targetNormX: number,
       targetNormY: number,
       zoomScalePct: number,
       transitionSec: number,
-      easeStyle: EaseStyle
+      easeStyle: EaseStyle,
+      usePremiereAnchor: boolean,
+      panStops?: CameraPanStop[]
+    ) => Promise<void>;
+    onRunZoomedPan: (
+      targetNormX: number,
+      targetNormY: number,
+      transitionSec: number,
+      easeStyle: EaseStyle,
+      usePremiereAnchor: boolean,
+      targetScalePct?: number
     ) => Promise<void>;
     onRunAutoCamera: () => Promise<void>;
     onResetClip: () => Promise<void>;
+    onLog: (msg: string, isError?: boolean) => void;
   }
 
   let {
@@ -23,17 +52,67 @@
     cameraConfig,
     busy,
     onChangeConfig,
-    onRefreshContext,
+    onCaptureFrame,
+    onSetAnchorPoint,
     onRunManualZoom,
+    onRunZoomedPan,
     onRunAutoCamera,
     onResetClip,
+    onLog,
   }: Props = $props();
+
+  const QUICK_SPOTS = [
+    { id: "tl", label: "TL", x: 0.12, y: 0.12 },
+    { id: "tc", label: "TC", x: 0.5, y: 0.12 },
+    { id: "tr", label: "TR", x: 0.88, y: 0.12 },
+    { id: "ml", label: "ML", x: 0.12, y: 0.5 },
+    { id: "c", label: "C", x: 0.5, y: 0.5 },
+    { id: "mr", label: "MR", x: 0.88, y: 0.5 },
+    { id: "bl", label: "BL", x: 0.12, y: 0.88 },
+    { id: "bc", label: "BC", x: 0.5, y: 0.88 },
+    { id: "br", label: "BR", x: 0.88, y: 0.88 },
+  ] as const;
 
   let subMode = $state<"manual" | "auto">("manual");
   let targetNormX = $state(0.5);
   let targetNormY = $state(0.5);
   let dragging = $state(false);
+  let dragPreviewX = $state<number | null>(null);
+  let dragPreviewY = $state<number | null>(null);
   let padEl = $state<HTMLDivElement | null>(null);
+  let framePreviewUrl = $state("");
+  let capturingFrame = $state(false);
+  let showPanStops = $state(false);
+
+  // Live Effect Controls Scale awareness: default matches clip's unzoomed base scale
+  let clipBaseScale = $derived.by(() => {
+    const raw = ctx?.activeAnchor?.baseScale ?? ctx?.activeAnchor?.scale ?? 100;
+    return Number.isFinite(raw) && raw > 0 ? Number(raw.toFixed(1)) : 100;
+  });
+  let livePlayheadScale = $derived.by(() => {
+    const raw = ctx?.activeAnchor?.scale ?? clipBaseScale;
+    return Number.isFinite(raw) && raw > 0 ? Number(raw.toFixed(1)) : clipBaseScale;
+  });
+  let isZoomedAtPlayhead = $derived(livePlayheadScale > clipBaseScale + 1.0);
+
+  let manualZoomScalePct = $state<number>(100);
+  let lastSyncedBaseScale = 100;
+
+  $effect(() => {
+    const nextBase = clipBaseScale;
+    if (Math.abs(nextBase - lastSyncedBaseScale) > 0.25) {
+      lastSyncedBaseScale = nextBase;
+      manualZoomScalePct = nextBase;
+    }
+  });
+
+  // Multi-stop pan path inside I..O
+  let panStops = $state<CameraPanStop[]>([]);
+  let activeStopId = $state<string | null>(null);
+  let stopSeq = 0;
+
+  let focusSource = $derived<CameraFocusSource>(cameraConfig.focusSource ?? "anchor");
+  let usePremiereAnchor = $derived(focusSource === "anchor");
 
   let frameW = $derived(ctx?.frameWidth || 1920);
   let frameH = $derived(ctx?.frameHeight || 1080);
@@ -42,260 +121,824 @@
     Boolean(ctx && ctx.inSec !== null && ctx.outSec !== null && ctx.outSec > ctx.inSec)
   );
 
-  // Box size of simulated zoomed viewport inside Target Pad
-  let boxW = $derived(Math.min(100, (100 / Math.max(105, cameraConfig.zoomScalePct)) * 100));
+  let liveAnchorViewport = $derived.by(() => {
+    const a = ctx?.activeAnchor;
+    if (!a) return null;
+    // On unkeyframed clips, Anchor Point sits on screen at Position (posX, posY);
+    // on keyframed clips, read raw anchor (x, y) if user dragged it in Program Monitor.
+    const vx = a.isTimeVarying ? a.x : (a.posX ?? a.x);
+    const vy = a.isTimeVarying ? a.y : (a.posY ?? a.y);
+    return {
+      x: Math.max(0, Math.min(1, vx)),
+      y: Math.max(0, Math.min(1, vy)),
+      scale: a.scale,
+      isTimeVarying: Boolean(a.isTimeVarying),
+    };
+  });
+
+  let activeStop = $derived(
+    activeStopId ? panStops.find((s) => s.id === activeStopId) ?? null : null
+  );
+
+  let startFocusX = $derived(
+    usePremiereAnchor && liveAnchorViewport ? liveAnchorViewport.x : targetNormX
+  );
+  let startFocusY = $derived(
+    usePremiereAnchor && liveAnchorViewport ? liveAnchorViewport.y : targetNormY
+  );
+
+  let displayFocusX = $derived(
+    dragPreviewX !== null
+      ? dragPreviewX
+      : activeStop
+        ? activeStop.targetNormX
+        : startFocusX
+  );
+  let displayFocusY = $derived(
+    dragPreviewY !== null
+      ? dragPreviewY
+      : activeStop
+        ? activeStop.targetNormY
+        : startFocusY
+  );
+
+  let isCentered = $derived(
+    Math.abs(displayFocusX - 0.5) < 0.01 && Math.abs(displayFocusY - 0.5) < 0.01
+  );
+
+  let activeScalePct = $derived(
+    subMode === "manual" ? manualZoomScalePct : cameraConfig.zoomScalePct
+  );
+  let zoomDeltaPct = $derived(Number((manualZoomScalePct - clipBaseScale).toFixed(1)));
+  let canApplyManualZoom = $derived(manualZoomScalePct > clipBaseScale + 0.5);
+
+  let sliderMin = $derived(subMode === "manual" ? Math.floor(clipBaseScale) : 108);
+  let sliderMax = $derived(
+    subMode === "manual"
+      ? Math.max(250, Math.ceil(clipBaseScale + 150))
+      : Math.max(220, Math.ceil(clipBaseScale + 120))
+  );
+
+  let previewZoomRatio = $derived(
+    Math.max(
+      1,
+      (isZoomedAtPlayhead && !canApplyManualZoom ? livePlayheadScale : activeScalePct) /
+        Math.max(1, clipBaseScale)
+    )
+  );
+  let hasPreviewCrop = $derived(previewZoomRatio > 1.01);
+  let boxW = $derived(Math.min(100, (1 / previewZoomRatio) * 100));
   let boxH = $derived(boxW);
-  let boxLeft = $derived(Math.max(0, Math.min(100 - boxW, targetNormX * 100 - boxW / 2)));
-  let boxTop = $derived(Math.max(0, Math.min(100 - boxH, targetNormY * 100 - boxH / 2)));
+  let boxLeft = $derived(Math.max(0, Math.min(100 - boxW, displayFocusX * 100 - boxW / 2)));
+  let boxTop = $derived(Math.max(0, Math.min(100 - boxH, displayFocusY * 100 - boxH / 2)));
+
+  let sortedPanStops = $derived([...panStops].sort((a, b) => a.tlSec - b.tlSec));
+
+  let pathPoints = $derived.by(() => {
+    const pts: Array<{ id: string | null; label: string; x: number; y: number }> = [
+      { id: null, label: "1", x: startFocusX, y: startFocusY },
+    ];
+    sortedPanStops.forEach((st, idx) => {
+      pts.push({ id: st.id, label: String(idx + 2), x: st.targetNormX, y: st.targetNormY });
+    });
+    return pts;
+  });
 
   function update(patch: Partial<CameraPresetConfig>) {
     onChangeConfig({ ...cameraConfig, ...patch });
   }
 
-  function updatePointFromEvent(e: PointerEvent) {
-    if (!padEl) return;
+  function formatScale(val: number): string {
+    return Number.isInteger(val) ? `${val}%` : `${val.toFixed(1)}%`;
+  }
+
+  function setManualScale(next: number) {
+    const clamped = Math.max(clipBaseScale, Math.min(400, Number(next.toFixed(1))));
+    manualZoomScalePct = clamped;
+    if (clamped > clipBaseScale + 0.5) {
+      update({ zoomScalePct: Math.round(clamped) });
+    }
+  }
+
+  async function commitFocusPoint(x: number, y: number, fromUserInteraction = true) {
+    const nx = Number(Math.max(0, Math.min(1, x)).toFixed(3));
+    const ny = Number(Math.max(0, Math.min(1, y)).toFixed(3));
+
+    if (activeStopId) {
+      panStops = panStops.map((s) =>
+        s.id === activeStopId ? { ...s, targetNormX: nx, targetNormY: ny } : s
+      );
+      return;
+    }
+
+    targetNormX = nx;
+    targetNormY = ny;
+
+    if (usePremiereAnchor && fromUserInteraction) {
+      // Live-sync Premiere Pro's Program Monitor Anchor Point (zero frame shift on unkeyframed clips).
+      // If the clip already has keyframes, fall back to Target Pad cleanly so existing keyframes stay intact.
+      const synced = await onSetAnchorPoint(nx, ny);
+      if (!synced) {
+        update({ focusSource: "pad" });
+      }
+    }
+  }
+
+  function readPadCoords(e: PointerEvent): { x: number; y: number } | null {
+    if (!padEl) return null;
     const rect = padEl.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const x = Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / rect.height));
-    targetNormX = Number(x.toFixed(3));
-    targetNormY = Number(y.toFixed(3));
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)).toFixed(3)),
+      y: Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)).toFixed(3)),
+    };
+  }
+
+  function handlePadPointerDown(e: PointerEvent) {
+    if (busy) return;
+    const pt = readPadCoords(e);
+    if (!pt) return;
+    dragging = true;
+    (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+    if (activeStopId) {
+      panStops = panStops.map((s) =>
+        s.id === activeStopId ? { ...s, targetNormX: pt.x, targetNormY: pt.y } : s
+      );
+    } else {
+      dragPreviewX = pt.x;
+      dragPreviewY = pt.y;
+      targetNormX = pt.x;
+      targetNormY = pt.y;
+    }
+  }
+
+  function handlePadPointerMove(e: PointerEvent) {
+    if (!dragging) return;
+    const pt = readPadCoords(e);
+    if (!pt) return;
+    if (activeStopId) {
+      panStops = panStops.map((s) =>
+        s.id === activeStopId ? { ...s, targetNormX: pt.x, targetNormY: pt.y } : s
+      );
+    } else {
+      dragPreviewX = pt.x;
+      dragPreviewY = pt.y;
+      targetNormX = pt.x;
+      targetNormY = pt.y;
+    }
+  }
+
+  async function handlePadPointerUp() {
+    if (!dragging) return;
+    dragging = false;
+    const finalX = dragPreviewX;
+    const finalY = dragPreviewY;
+    dragPreviewX = null;
+    dragPreviewY = null;
+    if (!activeStopId && finalX !== null && finalY !== null) {
+      await commitFocusPoint(finalX, finalY, true);
+    }
+  }
+
+  function addPanStop() {
+    const inS = ctx?.inSec ?? 0;
+    const outS = ctx?.outSec ?? inS + 4;
+    const ph = ctx?.playheadSec ?? (inS + outS) / 2;
+    let tlSec: number;
+    if (hasValidIo && ph > inS + 0.25 && ph < outS - 0.25) {
+      tlSec = Number(ph.toFixed(2));
+    } else if (hasValidIo) {
+      const span = outS - inS;
+      const frac = Math.min(0.82, (panStops.length + 1) / (panStops.length + 2));
+      tlSec = Number((inS + span * frac).toFixed(2));
+    } else {
+      tlSec = Number(Math.max(0, ph).toFixed(2));
+    }
+
+    const prev = pathPoints[pathPoints.length - 1] || { x: 0.5, y: 0.5 };
+    const id = `pan_${++stopSeq}_${Date.now()}`;
+    panStops = [
+      ...panStops,
+      {
+        id,
+        tlSec,
+        targetNormX: prev.x >= 0.5 ? 0.14 : 0.86,
+        targetNormY: prev.y <= 0.5 ? 0.84 : 0.16,
+      },
+    ];
+    activeStopId = id;
+    showPanStops = true;
+  }
+
+  function updatePanStopTime(id: string, nextSec: number) {
+    if (!Number.isFinite(nextSec) || nextSec < 0) return;
+    panStops = panStops.map((s) =>
+      s.id === id ? { ...s, tlSec: Number(nextSec.toFixed(2)) } : s
+    );
+  }
+
+  function removePanStop(id: string) {
+    panStops = panStops.filter((s) => s.id !== id);
+    if (activeStopId === id) activeStopId = null;
+  }
+
+  async function handleGrabFrame() {
+    capturingFrame = true;
+    try {
+      framePreviewUrl = await onCaptureFrame();
+    } catch (e: any) {
+      onLog(e?.message || String(e), true);
+    } finally {
+      capturingFrame = false;
+    }
+  }
+
+  async function handleSlidePanAtPlayhead() {
+    const targetScaleOverride = canApplyManualZoom ? manualZoomScalePct : undefined;
+    await onRunZoomedPan(
+      displayFocusX,
+      displayFocusY,
+      cameraConfig.transitionSec,
+      cameraConfig.defaultEase,
+      usePremiereAnchor && !activeStop,
+      targetScaleOverride
+    );
   }
 </script>
 
-<div class="flex flex-col gap-2.5 p-3 text-xs">
-  <!-- Mode Toggle -->
-  <div class="grid grid-cols-2 gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
-    <button
-      type="button"
-      disabled={busy}
-      onclick={() => (subMode = "manual")}
-      class={`rounded-md py-1.5 text-[11px] font-semibold transition ${
-        subMode === "manual" ? "bg-amber-500 text-zinc-950" : "text-zinc-300 hover:bg-zinc-800"
-      }`}
-    >
-      Manual I/O Zoom
-    </button>
-    <button
-      type="button"
-      disabled={busy}
-      onclick={() => (subMode = "auto")}
-      class={`rounded-md py-1.5 text-[11px] font-semibold transition ${
-        subMode === "auto" ? "bg-amber-500 text-zinc-950" : "text-zinc-300 hover:bg-zinc-800"
-      }`}
-    >
-      Auto Slide Tracker
-    </button>
-  </div>
-
-  {#if subMode === "manual"}
-    <!-- I/O Bar -->
-    <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5">
-      <div class="text-[11px]">
-        {#if hasValidIo}
-          <span class="font-mono text-emerald-400">
-            I/O: {ctx?.inSec?.toFixed(2)}s → {ctx?.outSec?.toFixed(2)}s
-          </span>
-        {:else}
-          <span class="text-amber-300">Set I/O range for zoom punch-in</span>
-        {/if}
-      </div>
-      <button
-        type="button"
-        disabled={busy}
-        onclick={onRefreshContext}
-        class="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
-      >
-        Grab I/O
-      </button>
-    </div>
-
-    <!-- Interactive Target Pad -->
-    <div class="rounded-lg border border-zinc-800 bg-zinc-900/60 p-2">
-      <div class="mb-1.5 flex items-center justify-between text-[11px]">
-        <span class="text-zinc-300">
-          Target Pad <span class="font-mono text-zinc-500">({frameW}×{frameH})</span>
-        </span>
+<div class="divide-y divide-[#2a2a2e] text-[11px]">
+  <!-- Mode & Interactive Anchor / Focus Display -->
+  <section class="space-y-2.5 px-3 py-3">
+    <div class="flex items-center justify-between gap-2">
+      <div class="grid flex-1 grid-cols-2 rounded bg-[#141416] p-0.5">
         <button
           type="button"
-          onclick={() => {
-            targetNormX = 0.5;
-            targetNormY = 0.5;
-          }}
-          class="font-mono text-[10px] text-amber-400 hover:text-amber-300"
+          disabled={busy}
+          onclick={() => (subMode = "manual")}
+          class={`rounded-[3px] py-1 text-[10px] font-medium transition ${
+            subMode === "manual" ? "bg-[#2c2c32] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+          }`}
         >
-          ({Math.round(targetNormX * 100)}%, {Math.round(targetNormY * 100)}%) Reset
+          Manual
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onclick={() => (subMode = "auto")}
+          class={`rounded-[3px] py-1 text-[10px] font-medium transition ${
+            subMode === "auto" ? "bg-[#2c2c32] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+          }`}
+        >
+          Auto Track
         </button>
       </div>
 
+      {#if subMode === "manual"}
+        <div class="flex items-center gap-1 font-mono text-[10px] text-zinc-500">
+          <span>Base {formatScale(clipBaseScale)}</span>
+          {#if isZoomedAtPlayhead}
+            <span class="text-amber-400">· {formatScale(livePlayheadScale)}</span>
+          {/if}
+        </div>
+      {/if}
+    </div>
+
+    {#if subMode === "manual"}
+      <!-- Anchor Source Switch, Live Coords & Frame Grab -->
+      <div class="flex items-center justify-between gap-1.5">
+        <div class="flex items-center gap-0.5 rounded bg-[#141416] p-0.5">
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => {
+              activeStopId = null;
+              update({ focusSource: "anchor" });
+            }}
+            title="Live Premiere Anchor Point — drag here or in Program Monitor"
+            class={`rounded-[3px] px-2 py-0.5 text-[10px] font-medium transition ${
+              usePremiereAnchor && !activeStop
+                ? "bg-[#2c2c32] text-zinc-100"
+                : "text-zinc-500 hover:text-zinc-300"
+            }`}
+          >
+            Premiere Anchor
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => update({ focusSource: "pad" })}
+            title="Custom Target Pad coordinates"
+            class={`rounded-[3px] px-2 py-0.5 text-[10px] font-medium transition ${
+              !usePremiereAnchor || activeStop
+                ? "bg-[#2c2c32] text-zinc-100"
+                : "text-zinc-500 hover:text-zinc-300"
+            }`}
+          >
+            Target Pad
+          </button>
+        </div>
+
+        <div class="flex items-center gap-1">
+          {#if activeStop}
+            <button
+              type="button"
+              onclick={() => (activeStopId = null)}
+              class="rounded bg-[#27241e] px-1.5 py-0.5 text-[10px] text-amber-300 hover:bg-[#332e24]"
+            >
+              Stop #{sortedPanStops.findIndex((s) => s.id === activeStop?.id) + 2} · Done
+            </button>
+          {:else}
+            <span class="font-mono text-[10px] text-zinc-400">
+              {Math.round(displayFocusX * 100)}%, {Math.round(displayFocusY * 100)}%
+            </span>
+            {#if !isCentered}
+              <button
+                type="button"
+                disabled={busy}
+                onclick={() => commitFocusPoint(0.5, 0.5, true)}
+                title="Reset focus/anchor to center (50%, 50%)"
+                class="rounded px-1 py-0.5 text-[9px] text-zinc-500 hover:bg-[#27272c] hover:text-zinc-200"
+              >
+                Reset
+              </button>
+            {/if}
+          {/if}
+          <button
+            type="button"
+            disabled={busy || capturingFrame}
+            onclick={handleGrabFrame}
+            title="Grab playhead frame as preview background"
+            class="flex items-center gap-1 rounded border border-[#2f2f35] bg-[#222226] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-[#2c2c32] disabled:opacity-40"
+          >
+            <Camera class="h-3 w-3" />
+          </button>
+          {#if framePreviewUrl}
+            <button
+              type="button"
+              onclick={() => (framePreviewUrl = "")}
+              title="Clear preview frame"
+              class="rounded p-0.5 text-zinc-500 hover:text-zinc-200"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      <!-- Interactive Anchor / Target Display -->
       <div class="flex justify-center">
         <div
           bind:this={padEl}
           role="slider"
           tabindex="0"
-          aria-label="Camera zoom target pad"
-          aria-valuenow={Math.round(targetNormX * 100)}
-          style={`aspect-ratio: ${frameW} / ${frameH}; max-height: ${isPortrait ? "190px" : "155px"};`}
-          onpointerdown={(e) => {
-            dragging = true;
-            (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
-            updatePointFromEvent(e);
-          }}
-          onpointermove={(e) => dragging && updatePointFromEvent(e)}
-          onpointerup={() => (dragging = false)}
-          onpointercancel={() => (dragging = false)}
-          class="relative w-full cursor-crosshair select-none overflow-hidden rounded border border-zinc-700 bg-zinc-950"
+          aria-label="Draggable anchor and camera focus display"
+          aria-valuenow={Math.round(displayFocusX * 100)}
+          style={`aspect-ratio: ${frameW} / ${frameH}; max-height: ${isPortrait ? "180px" : "146px"};`}
+          onpointerdown={handlePadPointerDown}
+          onpointermove={handlePadPointerMove}
+          onpointerup={handlePadPointerUp}
+          onpointercancel={handlePadPointerUp}
+          class="relative w-full cursor-crosshair select-none overflow-hidden rounded border border-[#323238] bg-[#121214]"
         >
-          <!-- Rule of thirds grid -->
-          <div class="pointer-events-none absolute inset-y-0 left-1/3 w-px bg-zinc-800/80"></div>
-          <div class="pointer-events-none absolute inset-y-0 left-2/3 w-px bg-zinc-800/80"></div>
-          <div class="pointer-events-none absolute inset-x-0 top-1/3 h-px bg-zinc-800/80"></div>
-          <div class="pointer-events-none absolute inset-x-0 top-2/3 h-px bg-zinc-800/80"></div>
+          {#if framePreviewUrl}
+            <img
+              src={framePreviewUrl}
+              alt="Playhead preview"
+              draggable="false"
+              class="pointer-events-none absolute inset-0 h-full w-full object-fill opacity-85"
+            />
+          {/if}
 
-          <!-- Crop viewport preview -->
+          <!-- Subtle Rule of Thirds -->
+          <div class="pointer-events-none absolute inset-y-0 left-1/3 w-px bg-[#222227]"></div>
+          <div class="pointer-events-none absolute inset-y-0 left-2/3 w-px bg-[#222227]"></div>
+          <div class="pointer-events-none absolute inset-x-0 top-1/3 h-px bg-[#222227]"></div>
+          <div class="pointer-events-none absolute inset-x-0 top-2/3 h-px bg-[#222227]"></div>
+
+          <!-- Active Crosshair Guide Lines (always visible softly, stronger while dragging) -->
           <div
-            style={`left: ${boxLeft}%; top: ${boxTop}%; width: ${boxW}%; height: ${boxH}%;`}
-            class="pointer-events-none absolute border border-amber-400/70 bg-amber-500/10"
+            style={`left: ${displayFocusX * 100}%;`}
+            class={`pointer-events-none absolute inset-y-0 w-px ${
+              dragging ? "bg-amber-400/45" : "bg-zinc-600/20"
+            }`}
+          ></div>
+          <div
+            style={`top: ${displayFocusY * 100}%;`}
+            class={`pointer-events-none absolute inset-x-0 h-px ${
+              dragging ? "bg-amber-400/45" : "bg-zinc-600/20"
+            }`}
           ></div>
 
-          <!-- Target crosshair -->
-          <div
-            style={`left: ${targetNormX * 100}%; top: ${targetNormY * 100}%;`}
-            class="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
-          >
-            <div class="h-3.5 w-3.5 rounded-full border-2 border-amber-400 bg-amber-500/40 shadow"></div>
-          </div>
+          {#if pathPoints.length > 1}
+            <svg
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              class="pointer-events-none absolute inset-0 h-full w-full"
+            >
+              <polyline
+                fill="none"
+                stroke="#f59e0b"
+                stroke-opacity="0.7"
+                stroke-width="1.1"
+                stroke-dasharray="2.5 2"
+                points={pathPoints.map((p) => `${(p.x * 100).toFixed(1)},${(p.y * 100).toFixed(1)}`).join(" ")}
+              />
+            </svg>
+          {/if}
+
+          <!-- Zoomed Viewport Crop Box (shown clearly when Scale > Base) -->
+          {#if hasPreviewCrop}
+            <div
+              style={`left: ${boxLeft}%; top: ${boxTop}%; width: ${boxW}%; height: ${boxH}%;`}
+              class="pointer-events-none absolute border border-amber-400/75 bg-amber-500/10"
+            ></div>
+          {/if}
+
+          {#if pathPoints.length > 1}
+            {#each pathPoints as pt (pt.label)}
+              <div
+                style={`left: ${pt.x * 100}%; top: ${pt.y * 100}%; transform: translate(-50%, -50%);`}
+                class="pointer-events-none absolute"
+              >
+                <div
+                  class={`flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold ${
+                    pt.id === activeStopId
+                      ? "bg-white text-zinc-950"
+                      : "bg-amber-500 text-zinc-950"
+                  }`}
+                >
+                  {pt.label}
+                </div>
+              </div>
+            {/each}
+          {:else}
+            <!-- Authentic Premiere-style Draggable Anchor Point Reticle -->
+            <div
+              style={`left: ${displayFocusX * 100}%; top: ${displayFocusY * 100}%; transform: translate(-50%, -50%);`}
+              class="pointer-events-none absolute"
+            >
+              <svg viewBox="0 0 24 24" class="h-5 w-5">
+                <circle
+                  cx="12"
+                  cy="12"
+                  r="6"
+                  fill="rgba(245, 158, 11, 0.16)"
+                  stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"}
+                  stroke-width="1.6"
+                />
+                <line x1="12" y1="2" x2="12" y2="7" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
+                <line x1="12" y1="17" x2="12" y2="22" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
+                <line x1="2" y1="12" x2="7" y2="12" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
+                <line x1="17" y1="12" x2="22" y2="12" stroke={usePremiereAnchor ? "#e4e4e7" : "#f59e0b"} stroke-width="1.4" />
+                <circle cx="12" cy="12" r="1.6" fill="#f59e0b" />
+              </svg>
+            </div>
+          {/if}
         </div>
       </div>
-    </div>
-  {:else}
-    <!-- Auto Tracker Mode Selector -->
-    <div class="rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5">
-      <span class="mb-1.5 block text-[11px] font-medium text-zinc-400">Visual Detection Mode</span>
+
+      <!-- 9-Point Quick Corner Strip -->
+      <div class="grid grid-cols-9 gap-1">
+        {#each QUICK_SPOTS as spot (spot.id)}
+          {@const isSelected =
+            Math.abs(displayFocusX - spot.x) < 0.04 && Math.abs(displayFocusY - spot.y) < 0.04}
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => commitFocusPoint(spot.x, spot.y, true)}
+            class={`rounded py-1 font-mono text-[9px] transition ${
+              isSelected
+                ? "bg-amber-500 font-semibold text-zinc-950"
+                : "bg-[#141416] text-zinc-500 hover:bg-[#27272c] hover:text-zinc-200"
+            }`}
+          >
+            {spot.label}
+          </button>
+        {/each}
+      </div>
+    {:else}
       <div class="grid grid-cols-2 gap-1.5">
         {#each [
-          { id: "red-pen", title: "Red Pen / Ink", desc: "Tracks active handwriting" },
-          { id: "motion", title: "Slide / Motion", desc: "Follows high-contrast delta" },
+          { id: "red-pen", title: "Active Ink" },
+          { id: "motion", title: "Slide Motion" },
         ] as m (m.id)}
           <button
             type="button"
             disabled={busy}
             onclick={() => update({ autoTrackMode: m.id as AutoTrackMode })}
-            class={`rounded border p-2 text-left transition ${
+            class={`rounded border py-2 text-[11px] font-medium transition ${
               cameraConfig.autoTrackMode === m.id
-                ? "border-amber-500 bg-amber-500/15 text-amber-300"
-                : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                ? "border-amber-500/70 bg-[#27241e] text-zinc-100"
+                : "border-[#2c2c32] bg-[#161619] text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            <div class="text-[11px] font-semibold">{m.title}</div>
-            <div class="text-[10px] text-zinc-400">{m.desc}</div>
+            {m.title}
           </button>
         {/each}
       </div>
-    </div>
-  {/if}
+    {/if}
+  </section>
 
-  <!-- Shared Camera Sliders -->
-  <div class="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5">
-    <div class="grid grid-cols-2 gap-2.5">
-      <div>
-        <div class="mb-0.5 flex justify-between text-[11px]">
-          <span class="text-zinc-300">Zoom Scale</span>
-          <span class="font-mono text-amber-400">{cameraConfig.zoomScalePct}%</span>
+  <!-- Scale, Ramp & Actions -->
+  <section class="space-y-2.5 px-3 py-3">
+    <!-- Scale -->
+    <div>
+      <div class="mb-1 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5">
+          <span class="text-[10px] text-zinc-400">Scale</span>
+          {#if subMode === "manual" && canApplyManualZoom}
+            <span class="font-mono text-[10px] text-amber-400">+{zoomDeltaPct}%</span>
+          {/if}
         </div>
-        <input
-          type="range"
-          min="108"
-          max="220"
-          step="1"
-          disabled={busy}
-          value={cameraConfig.zoomScalePct}
-          oninput={(e) =>
-            update({ zoomScalePct: Number((e.currentTarget as HTMLInputElement).value) })
-          }
-          class="h-1.5 w-full cursor-pointer accent-amber-500"
-        />
+        <div class="flex items-center gap-1">
+          <input
+            type="number"
+            min={sliderMin}
+            max={400}
+            step="1"
+            disabled={busy}
+            aria-label="Zoom scale percentage"
+            value={subMode === "manual" ? manualZoomScalePct : cameraConfig.zoomScalePct}
+            oninput={(e) => {
+              const v = Number((e.currentTarget as HTMLInputElement).value);
+              if (!Number.isFinite(v)) return;
+              if (subMode === "manual") setManualScale(v);
+              else update({ zoomScalePct: Math.max(105, Math.min(300, Math.round(v))) });
+            }}
+            class="h-6 w-14 rounded border border-[#303036] bg-[#141416] px-1.5 text-right font-mono text-[11px] text-zinc-100 outline-none focus:border-zinc-500"
+          />
+          <span class="font-mono text-[10px] text-zinc-500">%</span>
+        </div>
       </div>
 
-      <div>
-        <div class="mb-0.5 flex justify-between text-[11px]">
-          <span class="text-zinc-300">Ramp Time</span>
-          <span class="font-mono text-amber-400">{cameraConfig.transitionSec.toFixed(2)}s</span>
+      <input
+        type="range"
+        min={sliderMin}
+        max={sliderMax}
+        step="1"
+        disabled={busy}
+        value={subMode === "manual" ? manualZoomScalePct : cameraConfig.zoomScalePct}
+        oninput={(e) => {
+          const v = Number((e.currentTarget as HTMLInputElement).value);
+          if (subMode === "manual") setManualScale(v);
+          else update({ zoomScalePct: v });
+        }}
+        class="w-full cursor-pointer"
+      />
+
+      {#if subMode === "manual"}
+        <div class="mt-1.5 grid grid-cols-5 gap-1">
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => setManualScale(clipBaseScale)}
+            class={`rounded py-0.5 font-mono text-[10px] transition ${
+              !canApplyManualZoom
+                ? "bg-[#2c2c32] text-zinc-100"
+                : "bg-[#141416] text-zinc-500 hover:bg-[#242429] hover:text-zinc-200"
+            }`}
+          >
+            Base
+          </button>
+          {#each [15, 25, 40, 60] as delta (delta)}
+            {@const targetVal = Number((clipBaseScale + delta).toFixed(1))}
+            <button
+              type="button"
+              disabled={busy}
+              onclick={() => setManualScale(targetVal)}
+              class={`rounded py-0.5 font-mono text-[10px] transition ${
+                Math.abs(manualZoomScalePct - targetVal) < 0.6
+                  ? "bg-amber-500 font-semibold text-zinc-950"
+                  : "bg-[#141416] text-zinc-400 hover:bg-[#242429] hover:text-zinc-200"
+              }`}
+            >
+              +{delta}%
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <!-- Ramp & Ease -->
+    <div class="grid grid-cols-12 items-center gap-2 pt-0.5">
+      <div class="col-span-7">
+        <div class="mb-1 flex justify-between text-[10px]">
+          <span class="text-zinc-500">Ramp</span>
+          <span class="font-mono text-zinc-300">{cameraConfig.transitionSec.toFixed(2)}s</span>
         </div>
         <input
           type="range"
           min="0.15"
-          max="1.0"
+          max="1.2"
           step="0.01"
           disabled={busy}
           value={cameraConfig.transitionSec}
           oninput={(e) =>
             update({ transitionSec: Number((e.currentTarget as HTMLInputElement).value) })
           }
-          class="h-1.5 w-full cursor-pointer accent-amber-500"
+          class="w-full cursor-pointer"
         />
+      </div>
+
+      <div class="col-span-5">
+        <span class="mb-1 block text-right text-[10px] text-zinc-500">Ease</span>
+        <div class="grid grid-cols-2 rounded bg-[#141416] p-0.5">
+          {#each ["smooth", "snappy"] as ease (ease)}
+            <button
+              type="button"
+              disabled={busy}
+              onclick={() => update({ defaultEase: ease as EaseStyle })}
+              class={`rounded-[3px] py-0.5 text-[10px] font-medium capitalize transition ${
+                cameraConfig.defaultEase === ease
+                  ? "bg-[#2c2c32] text-zinc-100"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              {ease}
+            </button>
+          {/each}
+        </div>
       </div>
     </div>
 
-    <div class="flex items-center justify-between pt-0.5">
-      <span class="text-[11px] text-zinc-400">Hermite Ease Curve</span>
-      <div class="flex gap-1 rounded border border-zinc-800 bg-zinc-950 p-0.5">
-        {#each ["smooth", "snappy"] as ease (ease)}
+    <!-- Clean Actions -->
+    <div class="space-y-1.5 pt-1">
+      <div class="flex gap-1.5">
+        {#if subMode === "manual"}
+          <button
+            type="button"
+            disabled={busy || !canApplyManualZoom}
+            title={
+              canApplyManualZoom
+                ? "Apply zoom across In/Out"
+                : `Increase scale above ${formatScale(clipBaseScale)} to zoom`
+            }
+            onclick={() =>
+              onRunManualZoom(
+                targetNormX,
+                targetNormY,
+                manualZoomScalePct,
+                cameraConfig.transitionSec,
+                cameraConfig.defaultEase,
+                usePremiereAnchor,
+                sortedPanStops.length > 0 ? sortedPanStops : undefined
+              )
+            }
+            class="flex-1 rounded bg-amber-500 py-2 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            {busy
+              ? "Applying..."
+              : !canApplyManualZoom
+                ? `Scale > ${formatScale(clipBaseScale)} to Zoom`
+                : sortedPanStops.length > 0
+                  ? `Apply Zoom + ${sortedPanStops.length} Pan`
+                  : `Apply Zoom (${formatScale(manualZoomScalePct)})`}
+          </button>
+        {:else}
           <button
             type="button"
             disabled={busy}
-            onclick={() => update({ defaultEase: ease as EaseStyle })}
-            class={`rounded px-2.5 py-0.5 text-[11px] font-medium capitalize ${
-              cameraConfig.defaultEase === ease
-                ? "bg-zinc-700 text-amber-300"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
+            onclick={onRunAutoCamera}
+            class="flex-1 rounded bg-amber-500 py-2 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:opacity-35"
           >
-            {ease}
+            {busy ? "Tracking..." : "Run Auto Camera"}
           </button>
-        {/each}
+        {/if}
+
+        <button
+          type="button"
+          disabled={busy}
+          onclick={onResetClip}
+          title="Reset clip Motion"
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-[#303036] bg-[#242428] text-zinc-300 hover:bg-[#2f2f36] disabled:opacity-35"
+        >
+          <RotateCcw class="h-3.5 w-3.5" />
+        </button>
       </div>
+
+      {#if subMode === "manual"}
+        <button
+          type="button"
+          disabled={busy || !ctx}
+          onclick={handleSlidePanAtPlayhead}
+          title="Slide smoothly to selected target while staying zoomed at current playhead"
+          class={`flex w-full items-center justify-center gap-1.5 rounded border py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-35 ${
+            isZoomedAtPlayhead
+              ? "border-amber-500/70 bg-[#27241e] text-amber-200 hover:bg-[#312c22]"
+              : "border-[#303036] bg-[#222226] text-zinc-300 hover:bg-[#2c2c32]"
+          }`}
+        >
+          <Move class="h-3 w-3" />
+          <span>
+            {isZoomedAtPlayhead
+              ? `Slide Here (Stay ${formatScale(canApplyManualZoom ? manualZoomScalePct : livePlayheadScale)})`
+              : "Slide / Pan at Playhead"}
+          </span>
+        </button>
+      {/if}
     </div>
-  </div>
+  </section>
 
-  <!-- Action Buttons -->
-  <div class="flex gap-2">
-    {#if subMode === "manual"}
-      <button
-        type="button"
-        disabled={busy}
-        onclick={() =>
-          onRunManualZoom(
-            targetNormX,
-            targetNormY,
-            cameraConfig.zoomScalePct,
-            cameraConfig.transitionSec,
-            cameraConfig.defaultEase
-          )
-        }
-        class="flex-1 rounded-lg bg-amber-500 px-3 py-2.5 text-xs font-bold text-zinc-950 shadow transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
-      >
-        {busy ? "Keyframing..." : "Apply Punch-In"}
-      </button>
-    {:else}
-      <button
-        type="button"
-        disabled={busy}
-        onclick={onRunAutoCamera}
-        class="flex-1 rounded-lg bg-amber-500 px-3 py-2.5 text-xs font-bold text-zinc-950 shadow transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
-      >
-        {busy ? "Scanning Footage..." : "Run Auto Camera"}
-      </button>
-    {/if}
+  <!-- Collapsible: Multi-Stop Pan Path inside I/O -->
+  {#if subMode === "manual"}
+    <section class="px-3 py-2">
+      <div class="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onclick={() => (showPanStops = !showPanStops)}
+          class="flex items-center gap-1 py-0.5 text-[11px] font-medium text-zinc-300"
+        >
+          {#if showPanStops}
+            <ChevronDown class="h-3.5 w-3.5 text-zinc-500" />
+          {:else}
+            <ChevronRight class="h-3.5 w-3.5 text-zinc-500" />
+          {/if}
+          <span>Pan Stops</span>
+          {#if panStops.length > 0}
+            <span class="font-mono text-[10px] text-zinc-500">({panStops.length})</span>
+          {/if}
+        </button>
 
-    <button
-      type="button"
-      disabled={busy}
-      onclick={onResetClip}
-      title="Reset Motion Scale & Position at current playhead clip"
-      class="shrink-0 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
-    >
-      Reset Clip
-    </button>
-  </div>
+        <div class="flex items-center gap-1">
+          {#if panStops.length > 0}
+            <button
+              type="button"
+              disabled={busy}
+              onclick={() => {
+                panStops = [];
+                activeStopId = null;
+              }}
+              class="rounded px-1.5 py-0.5 text-[10px] text-zinc-500 hover:text-zinc-200"
+            >
+              Clear
+            </button>
+          {/if}
+          <button
+            type="button"
+            disabled={busy}
+            onclick={addPanStop}
+            class="flex items-center gap-0.5 rounded border border-[#303036] bg-[#242428] px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-[#2f2f36]"
+          >
+            <Plus class="h-3 w-3" />
+            <span>Add</span>
+          </button>
+        </div>
+      </div>
+
+      {#if showPanStops && sortedPanStops.length > 0}
+        <div class="mt-2 space-y-1">
+          {#each sortedPanStops as st, idx (st.id)}
+            {@const isEditing = activeStopId === st.id}
+            <div
+              class={`flex items-center gap-1.5 rounded px-2 py-1 text-[10px] ${
+                isEditing ? "bg-[#27241e] ring-1 ring-amber-500/60" : "bg-[#141416]"
+              }`}
+            >
+              <button
+                type="button"
+                onclick={() => (activeStopId = isEditing ? null : st.id)}
+                class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              >
+                <span class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500 text-[9px] font-bold text-zinc-950">
+                  {idx + 2}
+                </span>
+                <span class="font-mono text-zinc-300">
+                  {Math.round(st.targetNormX * 100)}%, {Math.round(st.targetNormY * 100)}%
+                </span>
+              </button>
+
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                aria-label={`Pan stop ${idx + 2} time`}
+                value={st.tlSec}
+                oninput={(e) => updatePanStopTime(st.id, Number((e.currentTarget as HTMLInputElement).value))}
+                class="h-5 w-14 rounded border border-[#303036] bg-[#1c1c1e] px-1 text-right font-mono text-[10px] text-zinc-100"
+              />
+              <span class="text-zinc-600">s</span>
+              {#if ctx}
+                <button
+                  type="button"
+                  title="Use playhead time"
+                  onclick={() => updatePanStopTime(st.id, ctx.playheadSec)}
+                  class="rounded bg-[#242428] px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-[#303036]"
+                >
+                  Now
+                </button>
+              {/if}
+              <button
+                type="button"
+                title="Remove stop"
+                onclick={() => removePanStop(st.id)}
+                class="rounded p-0.5 text-zinc-500 hover:text-red-400"
+              >
+                <Trash2 class="h-3 w-3" />
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
 </div>

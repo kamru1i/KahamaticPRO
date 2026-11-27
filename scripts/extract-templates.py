@@ -76,36 +76,6 @@ def main() -> None:
                 skv.text = ""
         text_params_clean.append(ET.tostring(cp, encoding="unicode"))
 
-    # Image / Badge template from V7[0]
-    v7_tr3 = m3_uid[vtg3.findall(".//Tracks/Track")[6].attrib["ObjectURef"]]
-    v7_it0 = m3_oid[v7_tr3.findall(".//TrackItems/TrackItem")[0].attrib["ObjectRef"]]
-    ch7 = m3_oid[v7_it0.find(".//ComponentOwner/Components").attrib["ObjectRef"]]
-    bcomps = [m3_oid[c.attrib["ObjectRef"]] for c in ch7.findall(".//Components/Component")]
-    opc7_tpl, mot7_tpl = bcomps[0], bcomps[1]
-    assert [c.findtext(".//MatchName") for c in (opc7_tpl, mot7_tpl)] == [
-        "AE.ADBE Opacity",
-        "AE.ADBE Motion",
-    ]
-    opc7_params_tpl = [m3_oid[p.attrib["ObjectRef"]] for p in opc7_tpl.findall(".//Params/Param")]
-    mot7_params_tpl = [m3_oid[p.attrib["ObjectRef"]] for p in mot7_tpl.findall(".//Params/Param")]
-
-    sc7 = m3_oid[v7_it0.find(".//SubClip").attrib["ObjectRef"]]
-    vc7 = m3_oid[sc7.find(".//Clip").attrib["ObjectRef"]]
-    ms7 = m3_oid[vc7.find(".//Source").attrib["ObjectRef"]]
-    mc7 = m3_uid[sc7.find(".//MasterClip").attrib["ObjectURef"]]
-    mc7_log = m3_oid[mc7.find(".//LoggingInfo").attrib["ObjectRef"]]
-    mc7_clip = m3_oid[mc7.find(".//Clips/Clip").attrib["ObjectRef"]]
-    mc7_accg = m3_oid[mc7.find(".//AudioClipChannelGroups").attrib["ObjectRef"]]
-    mc7_mrk = m3_oid[mc7_clip.find(".//MarkerOwner/Markers").attrib["ObjectRef"]]
-    med7 = m3_uid[ms7.find(".//Media").attrib["ObjectURef"]]
-    vs7 = m3_oid[med7.find(".//VideoStream").attrib["ObjectRef"]]
-    cpi7 = [
-        cpi
-        for cpi in t3.findall(".//ClipProjectItem")
-        if cpi.find(".//MasterClip") is not None
-        and cpi.find(".//MasterClip").attrib.get("ObjectURef") == mc7.attrib["ObjectUID"]
-    ][0]
-
     # Empty VideoTrack template from M2-10 V2 (guaranteed completely empty VideoTrack)
     t10 = ET.parse(M210_XML).getroot()
     m10_uid = {e.attrib["ObjectUID"]: e for e in list(t10) if "ObjectUID" in e.attrib}
@@ -134,25 +104,6 @@ def main() -> None:
             "masterClipItem": to_xml_str(mc0_clip),
             "media": to_xml_str(med0),
             "videoStream": to_xml_str(vs0),
-        },
-        "badge": {
-            "trackItem": to_xml_str(v7_it0),
-            "componentChain": to_xml_str(ch7),
-            "opacity": to_xml_str(opc7_tpl),
-            "opacityParams": [to_xml_str(p) for p in opc7_params_tpl],
-            "motion": to_xml_str(mot7_tpl),
-            "motionParams": [to_xml_str(p) for p in mot7_params_tpl],
-            "subClip": to_xml_str(sc7),
-            "videoClip": to_xml_str(vc7),
-            "videoMediaSource": to_xml_str(ms7),
-            "masterClip": to_xml_str(mc7),
-            "loggingInfo": to_xml_str(mc7_log),
-            "audioClipChannelGroups": to_xml_str(mc7_accg),
-            "masterClipItem": to_xml_str(mc7_clip),
-            "markers": to_xml_str(mc7_mrk),
-            "media": to_xml_str(med7),
-            "videoStream": to_xml_str(vs7),
-            "clipProjectItem": to_xml_str(cpi7),
         },
     }
 

@@ -80,7 +80,20 @@ function main() {
     throw new Error(`Missing required Premiere templates JSON: ${tplPath}`);
   }
 
-  console.log(`Assembled dist-cep/ successfully (ES3 JSX OK, file:// IIFE HTML OK, templates ${(fs.statSync(tplPath).size / 1024).toFixed(1)} KB).`);
+  // 6. Enforce Chrome 99 CSS compatibility (CEP 12 embeds Chromium 99; oklch/oklab/color-mix drop styles)
+  const cssPath = path.join(OUT, "assets", "style.css");
+  if (!fs.existsSync(cssPath)) {
+    throw new Error(`Missing built CSS bundle: ${cssPath}`);
+  }
+  const cssText = fs.readFileSync(cssPath, "utf8");
+  const badCss = cssText.match(/\b(?:oklch|oklab|color-mix)\s*\(/i);
+  if (badCss) {
+    throw new Error(`Chrome 99 CSS check failed: found '${badCss[0]}' in ${cssPath}`);
+  }
+
+  console.log(
+    `Assembled dist-cep/ successfully (ES3 JSX OK, file:// IIFE HTML OK, Chrome 99 CSS OK [${(cssText.length / 1024).toFixed(1)} KB, 0 oklch, 0 color-mix], templates ${(fs.statSync(tplPath).size / 1024).toFixed(1)} KB).`
+  );
 }
 
 main();
