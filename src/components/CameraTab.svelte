@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import {
     Camera,
     ChevronDown,
@@ -81,10 +82,10 @@
   let capturingFrame = $state(false);
   let showPanStops = $state(false);
 
-  // Live 2-way Premiere Anchor sync state (coalesced in-flight queue so rapid drags never pile up)
+  // Live 2-way Premiere Anchor sync state (coalesced timer + in-flight guard so macOS CEF drag never stalls)
   let syncingPremiere = false;
   let queuedSync: { x: number; y: number } | null = null;
-  let lastSyncSentMs = 0;
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressPremierePollUntil = 0;
   let premiereSynced = $state(false);
 
@@ -113,7 +114,9 @@
   // Live sync FROM Premiere Pro Program Monitor -> our unified Anchor Pad
   $effect(() => {
     const a = ctx?.activeAnchor;
-    if (!a || dragging || syncingPremiere || Date.now() < suppressPremierePollUntil) return;
+    if (!a || dragging || syncingPremiere || queuedSync || Date.now() < suppressPremierePollUntil) {
+      return;
+    }
     const vx = Math.max(0, Math.min(1, Number(a.x.toFixed(3))));
     const vy = Math.max(0, Math.min(1, Number(a.y.toFixed(3))));
     if (Math.abs(vx - anchorNormX) > 0.004 || Math.abs(vy - anchorNormY) > 0.004) {
@@ -131,6 +134,7 @@
   let frameW = $derived(ctx?.frameWidth || 1920);
   let frameH = $derived(ctx?.frameHeight || 1080);
   let isPortrait = $derived(frameH > frameW);
+  let padMaxH = $derived(isPortrait ? 200 : 170);
   let hasValidIo = $derived(
     Boolean(ctx && ctx.inSec !== null && ctx.outSec !== null && ctx.outSec > ctx.inSec)
   );
@@ -207,8 +211,7 @@
       while (queuedSync) {
         const next = queuedSync;
         queuedSync = null;
-        lastSyncSentMs = Date.now();
-        suppressPremierePollUntil = Date.now() + 1200;
+        suppressPremierePollUntil = Date.now() + 1800;
         const ok = await onSetAnchorPoint(next.x, next.y);
         premiereSynced = ok;
       }
@@ -219,8 +222,19 @@
 
   function schedulePremiereSync(x: number, y: number, immediate = false) {
     queuedSync = { x, y };
-    if (immediate || Date.now() - lastSyncSentMs >= 85) {
+    if (immediate) {
+      if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
       void flushPremiereAnchorSync();
+      return;
+    }
+    if (!syncTimer) {
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        void flushPremiereAnchorSync();
+      }, 75);
     }
   }
 
@@ -237,43 +251,75 @@
 
     anchorNormX = nx;
     anchorNormY = ny;
-    suppressPremierePollUntil = Date.now() + 1200;
+    suppressPremierePollUntil = Date.now() + 1800;
     schedulePremiereSync(nx, ny, syncImmediate);
   }
 
-  function readPadCoords(e: PointerEvent): { x: number; y: number } | null {
+  function readPadClientCoords(clientX: number, clientY: number): { x: number; y: number } | null {
     if (!padEl) return null;
     const rect = padEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     return {
-      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+      x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
     };
   }
 
-  function handlePadPointerDown(e: PointerEvent) {
-    if (busy) return;
-    const pt = readPadCoords(e);
-    if (!pt) return;
-    dragging = true;
-    (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
-    setUnifiedPoint(pt.x, pt.y, true);
-  }
-
-  function handlePadPointerMove(e: PointerEvent) {
+  function onWindowMouseMove(e: MouseEvent) {
     if (!dragging) return;
-    const pt = readPadCoords(e);
+    if (e.buttons === 0) {
+      stopDrag();
+      return;
+    }
+    e.preventDefault();
+    const pt = readPadClientCoords(e.clientX, e.clientY);
     if (!pt) return;
     setUnifiedPoint(pt.x, pt.y, false);
   }
 
-  function handlePadPointerUp() {
+  function onWindowMouseUp(e: MouseEvent) {
     if (!dragging) return;
-    dragging = false;
-    if (!activeStopId) {
+    const pt = readPadClientCoords(e.clientX, e.clientY);
+    if (pt) {
+      setUnifiedPoint(pt.x, pt.y, true);
+    } else if (!activeStopId) {
       schedulePremiereSync(anchorNormX, anchorNormY, true);
     }
+    stopDrag();
   }
+
+  function stopDrag() {
+    dragging = false;
+    window.removeEventListener("mousemove", onWindowMouseMove, true);
+    window.removeEventListener("mouseup", onWindowMouseUp, true);
+    window.removeEventListener("blur", stopDrag);
+  }
+
+  function startDrag(e: MouseEvent, jumpImmediately: boolean) {
+    if (busy || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragging = true;
+    suppressPremierePollUntil = Date.now() + 2500;
+    if (jumpImmediately) {
+      const pt = readPadClientCoords(e.clientX, e.clientY);
+      if (pt) {
+        // Defer Premiere evalScript slightly (~75ms) so macOS CEF mouse capture is never disrupted on mousedown
+        setUnifiedPoint(pt.x, pt.y, false);
+      }
+    }
+    window.addEventListener("mousemove", onWindowMouseMove, true);
+    window.addEventListener("mouseup", onWindowMouseUp, true);
+    window.addEventListener("blur", stopDrag);
+  }
+
+  onDestroy(() => {
+    stopDrag();
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
+  });
 
   function addPanStop() {
     const inS = ctx?.inSec ?? 0;
@@ -421,9 +467,10 @@
             disabled={busy || capturingFrame}
             onclick={handleGrabFrame}
             title="Grab playhead frame as preview background"
-            class="flex items-center justify-center rounded border border-[#2f2f35] bg-[#222226] px-1.5 py-0.5 text-zinc-300 hover:bg-[#2c2c32] disabled:opacity-40"
+            class="flex items-center gap-1 rounded border border-[#2f2f35] bg-[#222226] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-[#2c2c32] disabled:opacity-40"
           >
             <Camera class="h-3 w-3" />
+            <span>{capturingFrame ? "..." : "Frame"}</span>
           </button>
           {#if framePreviewUrl}
             <button
@@ -438,7 +485,7 @@
         </div>
       </div>
 
-      <!-- Unified Interactive Anchor Pad (2-Way Synced with Premiere Program Monitor) -->
+      <!-- Unified Proportional Interactive Anchor Monitor (Native Mouse Drag, CEP-Safe) -->
       <div class="flex justify-center">
         <div
           bind:this={padEl}
@@ -446,12 +493,11 @@
           tabindex="0"
           aria-label="Draggable live anchor point pad"
           aria-valuenow={Math.round(displayFocusX * 100)}
-          style={`aspect-ratio: ${frameW} / ${frameH}; max-height: ${isPortrait ? "180px" : "148px"};`}
-          onpointerdown={handlePadPointerDown}
-          onpointermove={handlePadPointerMove}
-          onpointerup={handlePadPointerUp}
-          onpointercancel={handlePadPointerUp}
-          class="relative w-full cursor-crosshair select-none overflow-hidden rounded border border-[#323238] bg-[#121214]"
+          style={`width: min(100%, ${Math.round((padMaxH * frameW) / frameH)}px); aspect-ratio: ${frameW} / ${frameH}; max-height: ${padMaxH}px;`}
+          onmousedown={(e) => startDrag(e, true)}
+          class={`relative select-none overflow-hidden rounded border bg-[#121214] ${
+            dragging ? "cursor-grabbing border-amber-500/70" : "cursor-crosshair border-[#323238]"
+          }`}
         >
           {#if framePreviewUrl}
             <img
@@ -472,13 +518,13 @@
           <div
             style={`left: ${displayFocusX * 100}%;`}
             class={`pointer-events-none absolute inset-y-0 w-px ${
-              dragging ? "bg-amber-400/50" : "bg-zinc-600/20"
+              dragging ? "bg-amber-400/60" : "bg-zinc-600/25"
             }`}
           ></div>
           <div
             style={`top: ${displayFocusY * 100}%;`}
             class={`pointer-events-none absolute inset-x-0 h-px ${
-              dragging ? "bg-amber-400/50" : "bg-zinc-600/20"
+              dragging ? "bg-amber-400/60" : "bg-zinc-600/25"
             }`}
           ></div>
 
@@ -525,27 +571,33 @@
               </div>
             {/each}
           {:else}
-            <!-- Draggable Anchor Point Reticle -->
-            <div
+            <!-- Direct Grabbable Anchor Point Handle (click & drag the dot itself or anywhere in the box) -->
+            <button
+              type="button"
+              tabindex="-1"
+              aria-label="Drag anchor point"
+              onmousedown={(e) => startDrag(e, false)}
               style={`left: ${displayFocusX * 100}%; top: ${displayFocusY * 100}%; transform: translate(-50%, -50%);`}
-              class="pointer-events-none absolute"
+              class={`absolute flex h-8 w-8 items-center justify-center rounded-full bg-transparent outline-none ${
+                dragging ? "cursor-grabbing" : "cursor-grab"
+              }`}
             >
-              <svg viewBox="0 0 24 24" class="h-5 w-5">
+              <svg viewBox="0 0 24 24" class="pointer-events-none h-6 w-6">
                 <circle
                   cx="12"
                   cy="12"
-                  r="6"
-                  fill="rgba(245, 158, 11, 0.18)"
+                  r="6.5"
+                  fill={dragging ? "rgba(245, 158, 11, 0.35)" : "rgba(245, 158, 11, 0.16)"}
                   stroke="#f59e0b"
-                  stroke-width="1.6"
+                  stroke-width="1.7"
                 />
-                <line x1="12" y1="2" x2="12" y2="7" stroke="#f59e0b" stroke-width="1.4" />
-                <line x1="12" y1="17" x2="12" y2="22" stroke="#f59e0b" stroke-width="1.4" />
-                <line x1="2" y1="12" x2="7" y2="12" stroke="#f59e0b" stroke-width="1.4" />
-                <line x1="17" y1="12" x2="22" y2="12" stroke="#f59e0b" stroke-width="1.4" />
-                <circle cx="12" cy="12" r="1.6" fill="#fef3c7" />
+                <line x1="12" y1="1.5" x2="12" y2="7" stroke="#f59e0b" stroke-width="1.5" />
+                <line x1="12" y1="17" x2="12" y2="22.5" stroke="#f59e0b" stroke-width="1.5" />
+                <line x1="1.5" y1="12" x2="7" y2="12" stroke="#f59e0b" stroke-width="1.5" />
+                <line x1="17" y1="12" x2="22.5" y2="12" stroke="#f59e0b" stroke-width="1.5" />
+                <circle cx="12" cy="12" r="1.8" fill="#fef3c7" />
               </svg>
-            </div>
+            </button>
           {/if}
         </div>
       </div>
