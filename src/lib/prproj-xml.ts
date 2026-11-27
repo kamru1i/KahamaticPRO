@@ -16,7 +16,6 @@ import type {
   FlowCurveSpec,
   FlowEaseScope,
   KineticStyle,
-  Phase1CutPlanItem,
 } from "./types";
 
 export const TICKS_PER_SEC = 254016000000n;
@@ -48,15 +47,6 @@ export interface PremiereTemplates {
 
 const TEMPLATES = templatesData as PremiereTemplates;
 const BASE_H352_BYTES = hexToBytes(TEMPLATES.h352BaseHex);
-
-const GC_PRIVATE_TAGS = new Set([
-  "VideoClipTrackItem",
-  "VideoComponentChain",
-  "VideoFilterComponent",
-  "VideoComponentParam",
-  "SubClip",
-  "VideoClip",
-]);
 
 function canUseNativeDom(): boolean {
   return (
@@ -322,113 +312,6 @@ export class PrprojDocument {
       }
     }
     return hydrated;
-  }
-
-  /**
-   * Detach TrackItem reference tags and safely garbage-collect clip-private OIDs
-   * that are no longer referenced anywhere else in the project.
-   */
-  removeTrackItemRefsWithGc(trackItemsList: Element, refsToRemove: Element[]): number {
-    if (refsToRemove.length === 0) return 0;
-    this.hydrateBinaryHashes();
-
-    const seedOids: string[] = [];
-    for (const r of refsToRemove) {
-      const refId = r.getAttribute("ObjectRef");
-      if (refId) seedOids.push(refId);
-      if (r.parentNode === trackItemsList) {
-        trackItemsList.removeChild(r);
-      }
-    }
-
-    // Re-index any remaining TrackItem refs cleanly
-    const remaining = childElements(trackItemsList, "TrackItem");
-    for (let i = 0; i < remaining.length; i++) {
-      remaining[i].setAttribute("Index", String(i));
-    }
-
-    // Walk outgoing ObjectRef links strictly into clip-private element tags
-    const candidateOids = new Set<string>();
-    const queue = [...seedOids];
-    while (queue.length > 0) {
-      const oidStr = queue.pop()!;
-      if (candidateOids.has(oidStr)) continue;
-      const el = this.oid.get(oidStr);
-      if (!el || !GC_PRIVATE_TAGS.has(el.tagName)) continue;
-      candidateOids.add(oidStr);
-
-      const walkStack: Element[] = [el];
-      while (walkStack.length > 0) {
-        const cur = walkStack.pop()!;
-        const ref = cur.getAttribute("ObjectRef");
-        if (ref && !candidateOids.has(ref)) {
-          queue.push(ref);
-        }
-        for (let i = 0; i < cur.childNodes.length; i++) {
-          const c = cur.childNodes[i];
-          if (isElement(c)) walkStack.push(c);
-        }
-      }
-    }
-
-    if (candidateOids.size === 0) return 0;
-
-    // Protect any candidate still referenced by surviving elements (and transitively its descendants)
-    const protectedOids = new Set<string>();
-    const protectQueue: string[] = [];
-    for (let i = 0; i < this.root.childNodes.length; i++) {
-      const top = this.root.childNodes[i];
-      if (!isElement(top)) continue;
-      const topOid = top.getAttribute("ObjectID") || "";
-      if (topOid && candidateOids.has(topOid)) continue;
-
-      const scanStack: Element[] = [top];
-      while (scanStack.length > 0) {
-        const cur = scanStack.pop()!;
-        const ref = cur.getAttribute("ObjectRef");
-        if (ref && candidateOids.has(ref) && !protectedOids.has(ref)) {
-          protectedOids.add(ref);
-          protectQueue.push(ref);
-        }
-        for (let j = 0; j < cur.childNodes.length; j++) {
-          const c = cur.childNodes[j];
-          if (isElement(c)) scanStack.push(c);
-        }
-      }
-    }
-    while (protectQueue.length > 0) {
-      const pid = protectQueue.pop()!;
-      const pEl = this.oid.get(pid);
-      if (!pEl) continue;
-      const walkStack: Element[] = [pEl];
-      while (walkStack.length > 0) {
-        const cur = walkStack.pop()!;
-        const ref = cur.getAttribute("ObjectRef");
-        if (ref && candidateOids.has(ref) && !protectedOids.has(ref)) {
-          protectedOids.add(ref);
-          protectQueue.push(ref);
-        }
-        for (let j = 0; j < cur.childNodes.length; j++) {
-          const c = cur.childNodes[j];
-          if (isElement(c)) walkStack.push(c);
-        }
-      }
-    }
-
-    let removedCount = 0;
-    for (const oidStr of candidateOids) {
-      if (protectedOids.has(oidStr)) continue;
-      const el = this.oid.get(oidStr);
-      if (!el) continue;
-      if (el.parentNode) {
-        el.parentNode.removeChild(el);
-      }
-      this.oid.delete(oidStr);
-      this.addedTopSet.delete(el);
-      removedCount += 1;
-    }
-    this.modifiedTrackItemsContainers.add(trackItemsList);
-    return removedCount;
   }
 
   findSequenceGroups(sequenceUid: string): {
@@ -939,7 +822,20 @@ export function injectKineticTextPhrase(
       pe.setAttribute("ObjectID", pOid);
       g2RefNodes[pidx].setAttribute("ObjectRef", pOid);
 
-      if (opts.style === "clean-rise") {
+      if (opts.style === "static") {
+        const centerStr = `-91445760000000000,${cx}:${cy},0,0,0,0,0,0,5,4,0,0,0,0`;
+        if (pidx === 0 || pidx === 1) {
+          doc.setParamStatic(pe, centerStr);
+        } else if (pidx === 3) {
+          doc.setParamStatic(pe, "-91445760000000000,100.,0,0,0,0,0,0");
+        } else if (pidx === 5) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        } else if (pidx === 8) {
+          doc.setParamStatic(pe, "-91445760000000000,100.,0,0,0,0,0,0");
+        } else if (pidx === 10) {
+          doc.setParamStatic(pe, "-91445760000000000,0.,0,0,0,0,0,0");
+        }
+      } else if (opts.style === "clean-rise") {
         const riseTicks = clampAnimTicks(14);
         const riseEnd = SYNTHETIC_ORIGIN + riseTicks;
         if (pidx === 1) {
@@ -1294,81 +1190,6 @@ export function restyleExistingTextClips(
   }
 
   return { updatedCount, skippedCount };
-}
-
-export interface RemoveExistingTextOptions {
-  sequenceId: string;
-  targetClips?: RestyleClipTarget[];
-}
-
-/**
- * Removes existing AE.ADBE Text graphic clips from V2+ tracks (all or selected),
- * preserving V1 footage, A1 audio, and non-text overlays (such as PNG badges),
- * while garbage-collecting unreferenced clip-private XML nodes cleanly.
- */
-export function removeExistingTextClips(
-  doc: PrprojDocument,
-  opts: RemoveExistingTextOptions
-): { removedCount: number; tracksTouched: number[] } {
-  doc.hydrateBinaryHashes();
-  const { videoTrackGroup } = doc.findSequenceGroups(opts.sequenceId);
-  const tracks = doc.getVideoTracks(videoTrackGroup);
-
-  const targets = opts.targetClips && opts.targetClips.length > 0 ? opts.targetClips : null;
-  const matchesTarget = (trackNum: number, start: bigint, end: bigint): boolean => {
-    if (!targets) return true;
-    return targets.some((t) => {
-      if (t.trackNum !== trackNum) return false;
-      const ts = BigInt(t.startTicks);
-      const te = BigInt(t.endTicks);
-      const diffS = start >= ts ? start - ts : ts - start;
-      const diffE = end >= te ? end - te : te - end;
-      return diffS <= 1000000n && diffE <= 1000000n;
-    });
-  };
-
-  let removedCount = 0;
-  const tracksTouched: number[] = [];
-
-  for (const tr of tracks) {
-    if (tr.trackNum < 2) continue;
-    const tis = doc.getClipTrackItemsContainer(tr.trackEl);
-    if (!tis) continue;
-    const refs = childElements(tis, "TrackItem");
-    const toRemove: Element[] = [];
-
-    for (const r of refs) {
-      const itemEl = doc.oid.get(r.getAttribute("ObjectRef") || "");
-      if (!itemEl) continue;
-      const ti = findByPath(itemEl, "ClipTrackItem", "TrackItem");
-      if (!ti) continue;
-      const start = BigInt(getText(ti, "Start") || "0");
-      const end = BigInt(getText(ti, "End") || "0");
-      if (!matchesTarget(tr.trackNum, start, end)) continue;
-
-      const chRef = findByPath(itemEl, "ComponentOwner", "Components")?.getAttribute("ObjectRef") || "";
-      const ch = doc.oid.get(chRef);
-      if (!ch) continue;
-
-      const compRefs = childElements(findFirstDescendant(ch, "Components") || ch, "Component");
-      const hasTextComp = compRefs.some((cr) => {
-        const comp = doc.oid.get(cr.getAttribute("ObjectRef") || "");
-        return Boolean(comp && getText(comp, "MatchName") === "AE.ADBE Text");
-      });
-      if (hasTextComp) {
-        toRemove.push(r);
-      }
-    }
-
-    if (toRemove.length > 0) {
-      doc.removeTrackItemRefsWithGc(tis, toRemove);
-      doc.sortAndReindexTrackItems(tis);
-      removedCount += toRemove.length;
-      tracksTouched.push(tr.trackNum);
-    }
-  }
-
-  return { removedCount, tracksTouched };
 }
 
 // =========================================================================
@@ -2583,128 +2404,6 @@ export function applyEasingToClipKeyframes(
   }
 
   return { updatedParams, updatedSegments, updatedClips };
-}
-
-// =========================================================================
-// 3. Phase 1 Clip Colorizer (Synced to Premiere Pro 26.0 LabelColors)
-// =========================================================================
-
-const LABEL_COLORS: Record<Phase1CutPlanItem["category"], { name: string; color: string }> = {
-  KEEP: { name: "BE.Prefs.LabelColors.13", color: "2579725" }, // Green
-  SILENCE: { name: "BE.Prefs.LabelColors.2", color: "480554" }, // Caribbean (Cyan)
-  BAD_TAKE: { name: "BE.Prefs.LabelColors.6", color: "3474060" }, // Rose (Red)
-};
-
-function setClipLabelProps(doc: PrprojDocument, clipEl: Element, label: { name: string; color: string }): void {
-  const innerClip = findFirstDescendant(clipEl, "Clip");
-  if (!innerClip) return;
-  let nodeEl = childElements(innerClip, "Node")[0] || null;
-  if (!nodeEl) {
-    nodeEl = doc.createEl("Node");
-    nodeEl.setAttribute("Version", "1");
-    innerClip.insertBefore(nodeEl, innerClip.firstChild);
-  }
-  let propsEl = childElements(nodeEl, "Properties")[0] || null;
-  if (!propsEl) {
-    propsEl = doc.createEl("Properties");
-    propsEl.setAttribute("Version", "1");
-    nodeEl.appendChild(propsEl);
-  }
-  let colorEl = childElements(propsEl, "asl.clip.label.color")[0] || null;
-  if (!colorEl) {
-    colorEl = doc.createEl("asl.clip.label.color");
-    propsEl.appendChild(colorEl);
-  }
-  setText(colorEl, label.color);
-
-  let nameEl = childElements(propsEl, "asl.clip.label.name")[0] || null;
-  if (!nameEl) {
-    nameEl = doc.createEl("asl.clip.label.name");
-    propsEl.appendChild(nameEl);
-  }
-  setText(nameEl, label.name);
-}
-
-function getClipTimelineSpan(it: Element): { start: bigint; end: bigint } {
-  const ti = findByPath(it, "ClipTrackItem", "TrackItem");
-  return {
-    start: BigInt(getText(ti, "Start") || "0"),
-    end: BigInt(getText(ti, "End") || "0"),
-  };
-}
-
-export function colorizePhase1Clips(
-  doc: PrprojDocument,
-  sequenceId: string,
-  items: Phase1CutPlanItem[]
-): number {
-  const { videoTrackGroup, audioTrackGroup } = doc.findSequenceGroups(sequenceId);
-  const v1Track = doc.getVideoTracks(videoTrackGroup)[0]?.trackEl;
-  const a1Ref = audioTrackGroup
-    ? (findByPath(audioTrackGroup, "TrackGroup", "Tracks") || findFirstDescendant(audioTrackGroup, "Tracks"))
-        ?.getElementsByTagName("Track")[0]
-    : null;
-  const a1Track = a1Ref ? doc.uid.get(a1Ref.getAttribute("ObjectURef") || "") : null;
-
-  const v1Clips: Array<{ el: Element; start: bigint; end: bigint }> = [];
-  if (v1Track) {
-    const tis = doc.getClipTrackItemsContainer(v1Track);
-    if (tis) {
-      for (const r of childElements(tis, "TrackItem")) {
-        const it = doc.oid.get(r.getAttribute("ObjectRef") || "");
-        if (it && it.tagName === "VideoClipTrackItem") {
-          const span = getClipTimelineSpan(it);
-          v1Clips.push({ el: it, ...span });
-        }
-      }
-    }
-  }
-
-  const a1Clips: Array<{ el: Element; start: bigint; end: bigint }> = [];
-  if (a1Track) {
-    const tis = doc.getClipTrackItemsContainer(a1Track);
-    if (tis) {
-      for (const r of childElements(tis, "TrackItem")) {
-        const it = doc.oid.get(r.getAttribute("ObjectRef") || "");
-        if (it && it.tagName === "AudioClipTrackItem") {
-          const span = getClipTimelineSpan(it);
-          a1Clips.push({ el: it, ...span });
-        }
-      }
-    }
-  }
-
-  let colored = 0;
-  for (const item of items) {
-    const label = LABEL_COLORS[item.category];
-    if (!label) continue;
-    const vEntry = v1Clips[item.seq_clip_idx];
-    if (vEntry) {
-      const sc = doc.oid.get(findFirstDescendant(vEntry.el, "SubClip")?.getAttribute("ObjectRef") || "");
-      const vc = sc ? doc.oid.get(findFirstDescendant(sc, "Clip")?.getAttribute("ObjectRef") || "") : undefined;
-      if (vc) {
-        setClipLabelProps(doc, vc, label);
-        colored += 1;
-      }
-
-      // Match A1 clips by timeline midpoint overlap against this V1 clip's [start, end]
-      const vMid = (vEntry.start + vEntry.end) / 2n;
-      const aMatches = a1Clips.filter((a) => a.end > a.start && a.start <= vMid && vMid <= a.end);
-      if (aMatches.length > 0) {
-        for (const aEntry of aMatches) {
-          const asc = doc.oid.get(findFirstDescendant(aEntry.el, "SubClip")?.getAttribute("ObjectRef") || "");
-          const ac = asc ? doc.oid.get(findFirstDescendant(asc, "Clip")?.getAttribute("ObjectRef") || "") : undefined;
-          if (ac) setClipLabelProps(doc, ac, label);
-        }
-      } else if (a1Clips[item.seq_clip_idx]) {
-        const ait = a1Clips[item.seq_clip_idx].el;
-        const scA = doc.oid.get(findFirstDescendant(ait, "SubClip")?.getAttribute("ObjectRef") || "");
-        const ac = scA ? doc.oid.get(findFirstDescendant(scA, "Clip")?.getAttribute("ObjectRef") || "") : undefined;
-        if (ac) setClipLabelProps(doc, ac, label);
-      }
-    }
-  }
-  return colored;
 }
 
 export function loadPrprojFromBuffer(gzOrXml: Buffer): PrprojDocument {

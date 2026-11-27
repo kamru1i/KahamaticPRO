@@ -1,20 +1,7 @@
-import { z } from "zod";
 import { createAbortError, isAbortError, nodeRequire } from "./cep-node";
-import type {
-  AudioPackManifestItem,
-  LanguageHint,
-  SubtitleLanguage,
-  TranscriptVoicedSpan,
-} from "./types";
+import type { SubtitleLanguage, TranscriptVoicedSpan } from "./types";
 
 export const GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
-
-export interface GeminiSegmentDecision {
-  seg_id: string;
-  decision: "KEEP" | "BAD_TAKE" | "SPLIT";
-  split_micro_idx?: number;
-  reason?: string;
-}
 
 export interface GeminiTimedWord {
   word: string;
@@ -28,47 +15,6 @@ export interface GeminiTranscriptCue {
   text: string;
   words?: GeminiTimedWord[];
 }
-
-const GeminiTranscriptCueSchema = z.object({
-  start_sec: z.number().finite().nonnegative(),
-  end_sec: z.number().finite().nonnegative(),
-  text: z.string(),
-});
-
-const GeminiTranscriptPayloadSchema = z.object({
-  cues: z.array(GeminiTranscriptCueSchema),
-});
-
-const GeminiDecisionItemSchema = z.object({
-  seg_id: z.string().min(1),
-  decision: z.enum(["KEEP", "BAD_TAKE", "SPLIT"]).catch("KEEP"),
-  split_micro_idx: z.number().int().nonnegative().nullable().optional(),
-  reason: z.string().nullable().optional(),
-});
-
-const GeminiDecisionsPayloadSchema = z.object({
-  decisions: z.array(GeminiDecisionItemSchema),
-});
-
-const GEMINI_RESPONSE_SCHEMA = {
-  type: "OBJECT",
-  properties: {
-    decisions: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        properties: {
-          seg_id: { type: "STRING" },
-          decision: { type: "STRING", enum: ["KEEP", "BAD_TAKE", "SPLIT"] },
-          split_micro_idx: { type: "INTEGER" },
-          reason: { type: "STRING" },
-        },
-        required: ["seg_id", "decision"],
-      },
-    },
-  },
-  required: ["decisions"],
-};
 
 export function extractGeminiText(resp: any): string {
   const parts = resp?.candidates?.[0]?.content?.parts;
@@ -88,30 +34,6 @@ export function extractGeminiText(resp: any): string {
     .map((p: any) => p.text)
     .join("");
   return fallback.trim();
-}
-
-function stripJsonFence(raw: string): string {
-  const t = raw.trim();
-  const m = t.match(/^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
-  return m ? m[1].trim() : t;
-}
-
-export function parseGeminiDecisionsJson(rawText: string): GeminiSegmentDecision[] {
-  const clean = stripJsonFence(rawText || "{}");
-  if (!clean) {
-    throw new Error("Empty Gemini decision payload");
-  }
-  const rawParsed = JSON.parse(clean);
-  const validated = GeminiDecisionsPayloadSchema.safeParse(rawParsed);
-  if (!validated.success) {
-    throw new Error(`Invalid Gemini decisions schema: ${validated.error.issues[0]?.message || "unknown schema error"}`);
-  }
-  return validated.data.decisions.map((d) => ({
-    seg_id: d.seg_id,
-    decision: d.decision,
-    split_micro_idx: typeof d.split_micro_idx === "number" ? d.split_micro_idx : undefined,
-    reason: typeof d.reason === "string" ? d.reason : "",
-  }));
 }
 
 export function parseProtobufSeconds(raw: unknown): number | null {
@@ -356,7 +278,8 @@ function requestGeminiJson(
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf8");
           if ((res.statusCode ?? 500) >= 400) {
-            finish(() => reject(new Error(`Gemini HTTP ${res.statusCode}: ${text.slice(0, 400)}`)));
+            // Keep up to 2000 chars so quota details (retryDelay / limit: 0 / PerDay) stay intact
+            finish(() => reject(new Error(`Gemini HTTP ${res.statusCode}: ${text.slice(0, 2000)}`)));
             return;
           }
           try {
@@ -412,45 +335,6 @@ function postGeminiJson(
   );
 }
 
-export const GEMINI_AUDIO_FALLBACK_MODELS = [
-  "gemini-3.6-flash",
-  "gemini-3.5-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-flash-lite-latest",
-  "gemini-3.8-flash",
-] as const;
-
-export function parseGeminiTranscriptJson(rawText: string): GeminiTranscriptCue[] {
-  const clean = stripJsonFence(rawText || "{}");
-  if (!clean) {
-    throw new Error("Empty Gemini transcript payload");
-  }
-  const rawParsed = JSON.parse(clean);
-  const validated = GeminiTranscriptPayloadSchema.safeParse(rawParsed);
-  if (!validated.success) {
-    throw new Error(
-      `Invalid Gemini transcript schema: ${validated.error.issues[0]?.message || "unknown schema error"}`
-    );
-  }
-  return validated.data.cues
-    .map((c) => ({
-      start_sec: c.start_sec,
-      end_sec: c.end_sec,
-      text: c.text.trim().replace(/\s+/g, " "),
-    }))
-    .filter((c) => c.text.length > 0 && c.end_sec > c.start_sec);
-}
-
-export function buildFallbackModelChain(primaryModel: string): string[] {
-  const cleanPrimary = (primaryModel || "gemini-3.6-flash").trim().replace(/^models\//, "");
-  const isNonJsonAudioModel = /(?:-tts\b|-transcribe\b|-image\b)/i.test(cleanPrimary);
-  const chain: string[] = isNonJsonAudioModel ? [] : [cleanPrimary];
-  for (const m of GEMINI_AUDIO_FALLBACK_MODELS) {
-    if (!chain.includes(m)) chain.push(m);
-  }
-  return chain;
-}
-
 export function parseRetryDelayMs(errText: string): number | null {
   const jsonMatch = errText.match(/"retryDelay"\s*:\s*"([\d.]+)s"/i);
   if (jsonMatch) {
@@ -469,18 +353,20 @@ export function isAuthFatalError(msg: string): boolean {
   return msg.includes("HTTP 401") || msg.includes("HTTP 403") || msg.includes("API_KEY_INVALID");
 }
 
-export function shouldFallbackModelError(msg: string): boolean {
-  if (isAuthFatalError(msg)) return false;
-  return (
-    msg.includes("HTTP 429") ||
-    msg.includes("HTTP 503") ||
-    msg.includes("HTTP 404") ||
-    msg.includes("RESOURCE_EXHAUSTED") ||
-    msg.includes("UNAVAILABLE") ||
-    msg.includes("quota") ||
-    msg.includes("high demand") ||
-    msg.includes("no longer available")
-  );
+export function formatGeminiErrorDetail(rawMsg: string): string {
+  const jsonIdx = rawMsg.indexOf("{");
+  if (jsonIdx >= 0) {
+    try {
+      const parsed = JSON.parse(rawMsg.slice(jsonIdx));
+      const apiMsg = parsed?.error?.message;
+      if (typeof apiMsg === "string" && apiMsg.trim()) {
+        return apiMsg.trim().replace(/\s+/g, " ").slice(0, 340);
+      }
+    } catch {
+      // fall through to raw slice
+    }
+  }
+  return rawMsg.replace(/\s+/g, " ").slice(0, 340);
 }
 
 function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
@@ -531,7 +417,6 @@ async function withRetry<T>(
         msg.includes("timed out") ||
         msg.includes("ECONNRESET") ||
         msg.includes("JSON") ||
-        msg.includes("decisions schema") ||
         msg.includes("Empty Gemini");
       if (!retryable || attempt === maxAttempts) break;
       const jitter = Math.floor(Math.random() * 450);
@@ -546,22 +431,6 @@ async function withRetry<T>(
     }
   }
   throw lastErr;
-}
-
-export async function listGeminiModels(apiKey: string): Promise<string[]> {
-  if (!apiKey.trim()) {
-    throw new Error("Enter your Gemini API Key first.");
-  }
-  const resp = await requestGeminiJson("GET", "/v1beta/models?pageSize=100", apiKey, undefined, 20000);
-  const rawModels: any[] = Array.isArray(resp?.models) ? resp.models : [];
-  return rawModels
-    .filter(
-      (m) =>
-        Array.isArray(m?.supportedGenerationMethods) &&
-        m.supportedGenerationMethods.includes("generateContent")
-    )
-    .map((m) => String(m.name || "").replace(/^models\//, ""))
-    .filter((id) => id === GEMINI_TRANSCRIBE_MODEL);
 }
 
 export async function testGeminiApiKey(
@@ -597,104 +466,6 @@ export async function testGeminiApiKey(
     20000
   );
   return extractGeminiText(resp) || "OK";
-}
-
-export async function classifyAudioPackWithGemini(params: {
-  apiKey: string;
-  model: string;
-  m4aPath: string;
-  segments: AudioPackManifestItem[];
-  languageHint: LanguageHint;
-  onStatus?: (msg: string) => void;
-  onModelSwitch?: (nextModel: string) => void;
-}): Promise<GeminiSegmentDecision[]> {
-  const fs = nodeRequire<typeof import("node:fs")>("fs");
-  const audioBuf = fs.readFileSync(params.m4aPath);
-  if (audioBuf.length < 128) {
-    throw new Error(`Audio pack is unexpectedly small or empty (${audioBuf.length} bytes): ${params.m4aPath}`);
-  }
-  const audioB64 = audioBuf.toString("base64");
-
-  const langLabel =
-    params.languageHint === "bn"
-      ? "Bengali with mixed English/technical terms"
-      : params.languageHint === "en"
-        ? "English"
-        : "Bangla / English / Bilingual auto-detect";
-
-  const slimManifest = params.segments.map((s) => ({
-    seg_id: s.seg_id,
-    dur: Number(s.dur.toFixed(2)),
-    micros: s.micros.map((m) => ({
-      micro_idx: m.micro_idx,
-      gap_dur: Number(m.gap_dur.toFixed(2)),
-      offset_sec: Number((m.tl_t - s.tl_start).toFixed(2)),
-    })),
-  }));
-
-  const prompt = [
-    `You are editing a raw spoken video lecture/monologue (${langLabel}).`,
-    `This compact audio pack contains consecutive speech segments separated by brief 880Hz sine-wave beeps.`,
-    `The ordered manifest of segments in this exact audio pack is:`,
-    JSON.stringify(slimManifest),
-    ``,
-    `Classify EVERY seg_id in the manifest:`,
-    `- "BAD_TAKE": false starts, aborted fragments, clear stumbles/fumbles, verbal slips followed by a clean re-recording in a later segment, or explicit retake markers ("sorry", "abar boli", etc.).`,
-    `- "SPLIT": when the FIRST half of a segment is a false start/bad take and the SECOND half after one of its listed micro_idx pauses is clean (provide split_micro_idx).`,
-    `- "KEEP": clean spoken content that moves the explanation forward.`,
-    ``,
-    `Be conservative when unsure: only mark BAD_TAKE/SPLIT when you are clearly confident the speaker restarted or stumbled.`,
-    `Return JSON strictly matching the schema.`,
-  ].join("\n");
-
-  const payload = {
-    contents: [
-      {
-        role: "user",
-        parts: [
-          { inlineData: { mimeType: "audio/mp4", data: audioB64 } },
-          { text: prompt },
-        ],
-      },
-    ],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: "application/json",
-      responseSchema: GEMINI_RESPONSE_SCHEMA,
-    },
-  };
-
-  const candidates = buildFallbackModelChain(params.model);
-  let lastErr: unknown;
-
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i];
-    if (i > 0) {
-      params.onStatus?.(`Model ${candidates[i - 1]} quota/busy -> switching to ${candidate}...`);
-    }
-    try {
-      const decisions = await withRetry(
-        async () => {
-          const resp = await postGeminiJson(candidate, params.apiKey, payload);
-          return parseGeminiDecisionsJson(extractGeminiText(resp));
-        },
-        2,
-        params.onStatus
-      );
-      if (i > 0) {
-        params.onModelSwitch?.(candidate);
-      }
-      return decisions;
-    } catch (err: any) {
-      lastErr = err;
-      const msg = String(err?.message || err);
-      if (!shouldFallbackModelError(msg) || i === candidates.length - 1) {
-        break;
-      }
-    }
-  }
-
-  throw lastErr;
 }
 
 /**
@@ -771,8 +542,9 @@ export async function transcribeAudioChunkWithGemini(params: {
     }
     const finalMsg = String(err?.message || err);
     if (finalMsg.includes("HTTP 429") || finalMsg.includes("quota")) {
+      const detail = formatGeminiErrorDetail(finalMsg);
       throw new Error(
-        `gemini-3.5-transcribe rate/quota limit reached. Try In/Out scope or wait briefly and retry. (${finalMsg.slice(0, 180)})`
+        `gemini-3.5-transcribe rate/quota limit reached. Try In/Out scope or wait briefly and retry. (${detail})`
       );
     }
     throw err;

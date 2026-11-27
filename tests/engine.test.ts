@@ -17,16 +17,14 @@ import {
 import { base64ToBytes, buildTextFlatBuffer, bytesToBase64, decodeTextFlatBuffer, hexToBytes } from "../src/lib/flatbuffer-text";
 import {
   alignTranscriptTextToVoicedSpans,
-  buildFallbackModelChain,
   buildLanguageCodesForTranscribe,
   extractGeminiText,
+  formatGeminiErrorDetail,
   GEMINI_TRANSCRIBE_MODEL,
+  isAuthFatalError,
   parseGemini35TranscribeResponse,
-  parseGeminiDecisionsJson,
-  parseGeminiTranscriptJson,
   parseProtobufSeconds,
   parseRetryDelayMs,
-  shouldFallbackModelError,
 } from "../src/lib/gemini";
 import {
   commitRedoTransition,
@@ -42,12 +40,10 @@ import {
   applyEasingToClipKeyframes,
   build8StepHermiteCameraKfs,
   clampCameraPos,
-  colorizePhase1Clips,
   injectCameraMoves,
   injectKineticTextPhrase,
   injectZoomedPanMove,
   PrprojDocument,
-  removeExistingTextClips,
   resetClipCamera,
   restyleExistingTextClips,
   TICKS_PER_SEC,
@@ -55,7 +51,6 @@ import {
 import { normalizeGeminiModel, sanitizeSettings } from "../src/lib/settings";
 import { compareSemver } from "../src/lib/updater";
 import {
-  buildCutPlanFromAnalysis,
   buildManualIoMoves,
   detectBanglaMnTofu,
   formatSrtTimestamp,
@@ -64,6 +59,7 @@ import {
   normalizeAlignedWordsToIo,
   normalizeSubtitleCueList,
   rechunkSubtitleCues,
+  resolveTextTimeRange,
   sanitizeBanglaMnTofu,
   snapChunkCuesToVoicedSpans,
   splitPhraseTokens,
@@ -128,13 +124,13 @@ describe("1. flatbuffer-text verified Adobe Text binary layout", () => {
   });
 });
 
-describe("2. prproj-xml kinetic text (all 4 styles, centerX/Y anchor, 9:16 VideoClipTrackItem FrameRect)", () => {
+describe("2. prproj-xml kinetic text (all 5 styles incl. static, centerX/Y anchor, 9:16 VideoClipTrackItem FrameRect)", () => {
   const sampleWords = [
     { word: "বীজগণিত", startSec: 1.0, endSec: 3.0, posX: 0.35, posY: 0.78, centerX: 0.41, centerY: 0.74, widthPx: 240, heightPx: 90 },
     { word: "থেকেই", startSec: 1.4, endSec: 3.0, posX: 0.55, posY: 0.78, centerX: 0.60, centerY: 0.74, widthPx: 190, heightPx: 90 },
   ];
 
-  it.each(["clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"] as const)(
+  it.each(["static", "clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"] as const)(
     "injects style '%s' cleanly on 16:9 (1920x1080) with 0 integrity errors",
     (style) => {
       const doc = readFixtureDoc();
@@ -158,6 +154,96 @@ describe("2. prproj-xml kinetic text (all 4 styles, centerX/Y anchor, 9:16 Video
       expect(xml).toContain("<FrameRect>0,0,1920,1080</FrameRect>");
     }
   );
+
+  it("produces zero Geometry2 animation keyframes (IsTimeVarying=false, Opacity 100, Shutter 0) for 'static' style", () => {
+    const doc = readFixtureDoc();
+    injectKineticTextPhrase(doc, {
+      sequenceId: SEQ_UID,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      frameTicks: FRAME_TICKS_30,
+      style: "static",
+      fontPostScript: "BanglaMN-Bold",
+      defaultFontSize: 80,
+      defaultColorHex: "#F4AD00",
+      words: [sampleWords[0]],
+    });
+    const { videoTrackGroup } = doc.findSequenceGroups(SEQ_UID);
+    const v2Track = doc.getVideoTracks(videoTrackGroup)[1].trackEl;
+    const item0 = doc.getTrackItemIntervals(v2Track)[0].itemEl;
+    const chRef = item0.getElementsByTagName("Components")[0]?.getAttribute("ObjectRef") || "";
+    const ch = doc.oid.get(chRef)!;
+    const geom2 = Array.from(ch.getElementsByTagName("Component"))
+      .map((c) => doc.oid.get(c.getAttribute("ObjectRef") || ""))
+      .find((c) => c && c.getElementsByTagName("MatchName")[0]?.textContent?.trim() === "AE.ADBE Geometry2");
+    expect(geom2).toBeTruthy();
+    const pRefs = Array.from(geom2!.getElementsByTagName("Param"));
+    for (const pr of pRefs) {
+      const pEl = doc.oid.get(pr.getAttribute("ObjectRef") || "")!;
+      const tv = pEl.getElementsByTagName("IsTimeVarying")[0]?.textContent?.trim();
+      expect(tv).not.toBe("true");
+      expect(pEl.getElementsByTagName("Keyframes").length).toBe(0);
+    }
+    const pPos = doc.oid.get(pRefs[1].getAttribute("ObjectRef") || "")!;
+    const pOpacity = doc.oid.get(pRefs[8].getAttribute("ObjectRef") || "")!;
+    const pShutter = doc.oid.get(pRefs[10].getAttribute("ObjectRef") || "")!;
+    expect(pPos.getElementsByTagName("StartKeyframe")[0].textContent).toContain(",0.41:0.74,");
+    expect(pOpacity.getElementsByTagName("StartKeyframe")[0].textContent).toContain(",100.,");
+    expect(pShutter.getElementsByTagName("StartKeyframe")[0].textContent).toContain(",0.,");
+  });
+
+  it("falls back cleanly to playhead + default duration when I/O is absent and pins first token to exact playhead", () => {
+    const phRange = resolveTextTimeRange(
+      {
+        inSec: null,
+        outSec: null,
+        inTicks: null,
+        outTicks: null,
+        playheadSec: 12.5,
+        playheadTicks: (375n * FRAME_TICKS_30).toString(),
+        frameTicks: FRAME_TICKS_30.toString(),
+        fps: 30,
+        fpsExact: 30,
+      },
+      4
+    );
+    expect(phRange.usedPlayheadFallback).toBe(true);
+    expect(phRange.startSec).toBeCloseTo(12.5, 4);
+    expect(phRange.endSec).toBeCloseTo(16.5, 4);
+    expect(phRange.durationSec).toBeCloseTo(4.0, 4);
+
+    const pinned = normalizeAlignedWordsToIo({
+      words: [
+        { word: "শুরু", startSec: 12.8, endSec: 16.5, posX: 0.4, posY: 0.8, widthPx: 120, heightPx: 60 },
+        { word: "পরের", startSec: 13.6, endSec: 16.5, posX: 0.55, posY: 0.8, widthPx: 120, heightPx: 60 },
+      ],
+      inSec: phRange.startSec,
+      outSec: phRange.endSec,
+      frameTicks: FRAME_TICKS_30,
+      inTicks: phRange.startTicks,
+      outTicks: phRange.endTicks,
+      pinFirstToStart: true,
+    });
+    expect(pinned[0].startSec).toBeCloseTo(12.5, 4);
+    expect(pinned[0].endSec).toBeCloseTo(16.5, 4);
+    expect(pinned[1].startSec).toBeCloseTo(13.6, 4);
+
+    // When I/O IS marked, exact I/O range is preserved
+    const ioRange = resolveTextTimeRange({
+      inSec: 5.0,
+      outSec: 8.5,
+      inTicks: (150n * FRAME_TICKS_30).toString(),
+      outTicks: (255n * FRAME_TICKS_30).toString(),
+      playheadSec: 12.5,
+      playheadTicks: (375n * FRAME_TICKS_30).toString(),
+      frameTicks: FRAME_TICKS_30.toString(),
+      fps: 30,
+      fpsExact: 30,
+    });
+    expect(ioRange.usedPlayheadFallback).toBe(false);
+    expect(ioRange.startSec).toBeCloseTo(5.0, 4);
+    expect(ioRange.endSec).toBeCloseTo(8.5, 4);
+  });
 
   it("places left-edge posX on AE.ADBE Text and visual centerX/centerY on Geometry2 for pop-bounce", () => {
     const doc = readFixtureDoc();
@@ -496,22 +582,7 @@ describe("3. prproj-xml camera Hermite keyframes, viewport projection, cross-cut
   });
 });
 
-describe("4. colorizer (A1 overlap), BinaryHash, cut plan, integrity & semver", () => {
-  it("colorizes V1 & time-overlapping A1 clips accurately and applies Premiere 26.0 LabelColors", () => {
-    const doc = readFixtureDoc();
-    const colored = colorizePhase1Clips(doc, SEQ_UID, [
-      { seq_clip_idx: 0, start_frame: 0, end_frame: 202, category: "KEEP", clip_label: "KEEP" },
-      { seq_clip_idx: 1, start_frame: 202, end_frame: 310, category: "BAD_TAKE", clip_label: "BAD" },
-    ]);
-    expect(colored).toBe(2);
-
-    const xml = doc.serialize();
-    expect(xml).toContain("BE.Prefs.LabelColors.13");
-    expect(xml).toContain("2579725");
-    expect(xml).toContain("BE.Prefs.LabelColors.6");
-    expect(xml).toContain("3474060");
-  });
-
+describe("4. BinaryHash hydration, integrity & semver", () => {
   it("hydrates deduplicated empty BinaryHash tags before structural mutations", () => {
     const doc = readFixtureDoc();
     const h = "aaaa1111-2222-3333-4444-555566667777";
@@ -523,58 +594,6 @@ describe("4. colorizer (A1 overlap), BinaryHash, cut plan, integrity & semver", 
     const hydrated = doc.hydrateBinaryHashes();
     expect(hydrated).toBeGreaterThanOrEqual(1);
     expect(dup.textContent?.trim()).toBe("SGVsbG8=");
-  });
-
-  it("builds cut plan with SPLIT false starts and coalesces adjacent KEEP intervals", () => {
-    const plan = buildCutPlanFromAnalysis(
-      SEQ_UID,
-      {
-        fps: 30,
-        sequenceTotalFrames: 600,
-        silences: [{ tl_start_frame: 300, tl_end_frame: 345, tl_start_sec: 10, tl_end_sec: 11.5, dur_sec: 1.5 }],
-        segments: [
-          {
-            seg_id: "SEG_1",
-            file_idx: 0,
-            src_start: 0,
-            src_end: 4,
-            tl_start: 0,
-            tl_end: 4,
-            dur: 4,
-            rms: 0.05,
-            peak_rms: 0.1,
-            micros: [{ micro_idx: 1, src_t: 1.5, tl_t: 1.5, gap_dur: 0.25 }],
-          },
-          {
-            seg_id: "SEG_2",
-            file_idx: 0,
-            src_start: 4,
-            src_end: 9,
-            tl_start: 4,
-            tl_end: 9,
-            dur: 5,
-            rms: 0.06,
-            peak_rms: 0.12,
-            micros: [],
-          },
-        ],
-        packs: [],
-      },
-      new Map([
-        ["SEG_1", { seg_id: "SEG_1", decision: "SPLIT", split_micro_idx: 1, reason: "false start" }],
-        ["SEG_2", { seg_id: "SEG_2", decision: "KEEP" }],
-      ])
-    );
-
-    expect(plan.clips[0].category).toBe("BAD_TAKE");
-    expect(plan.clips[0].end_frame).toBe(45);
-    expect(plan.clips[1].category).toBe("KEEP");
-    expect(plan.clips[1].start_frame).toBe(45);
-    expect(plan.clips[1].end_frame).toBe(300);
-    expect(plan.clips[2].category).toBe("SILENCE");
-    for (let i = 1; i < plan.razor_frames.length; i++) {
-      expect(plan.razor_frames[i]).toBeLessThan(plan.razor_frames[i - 1]);
-    }
   });
 
   it("compares semantic versions properly", () => {
@@ -598,7 +617,7 @@ describe("4. colorizer (A1 overlap), BinaryHash, cut plan, integrity & semver", 
 });
 
 describe.runIf(fs.existsSync(REAL_BACKUP_XML_PATH))("5. Real M2-10_clean_backup.xml full integration", () => {
-  it("runs text + camera + colorize on full 1.66 MB project XML with 0 integrity errors", () => {
+  it("runs text + camera on full 1.66 MB project XML with 0 integrity errors", () => {
     const doc = new PrprojDocument(fs.readFileSync(REAL_BACKUP_XML_PATH, "utf8"));
 
     const textRes = injectKineticTextPhrase(doc, {
@@ -634,16 +653,12 @@ describe.runIf(fs.existsSync(REAL_BACKUP_XML_PATH))("5. Real M2-10_clean_backup.
     });
     expect(moved).toBe(1);
 
-    colorizePhase1Clips(doc, SEQ_UID, [
-      { seq_clip_idx: 0, start_frame: 0, end_frame: 202, category: "KEEP", clip_label: "KEEP" },
-    ]);
-
     const integrity = doc.validateIntegrity();
     expect(integrity.topOidCount).toBeGreaterThan(100);
   });
 });
 
-describe("6. Gemini model migration, Zod schema validation, chunking & BanglaMN safety", () => {
+describe("6. Gemini model migration, Zod settings sanitization, chunking & BanglaMN safety", () => {
   it("skips thinking parts when extracting answer text from Gemini responses", () => {
     const mockResp = {
       candidates: [
@@ -651,34 +666,37 @@ describe("6. Gemini model migration, Zod schema validation, chunking & BanglaMN 
           content: {
             parts: [
               { thought: true, text: "Internal chain of thought reasoning..." },
-              { text: '{"decisions":[{"seg_id":"SEG_1","decision":"KEEP"}]}' },
+              { text: "OK" },
             ],
           },
         },
       ],
     };
-    expect(extractGeminiText(mockResp)).toBe('{"decisions":[{"seg_id":"SEG_1","decision":"KEEP"}]}');
+    expect(extractGeminiText(mockResp)).toBe("OK");
   });
 
-  it("validates Gemini JSON decisions with Zod and rejects malformed payloads", () => {
-    const good = parseGeminiDecisionsJson(
-      '```json\n{"decisions":[{"seg_id":"C01_S001","decision":"SPLIT","split_micro_idx":2,"reason":"restart"}]}\n```'
-    );
-    expect(good).toEqual([
-      { seg_id: "C01_S001", decision: "SPLIT", split_micro_idx: 2, reason: "restart" },
-    ]);
-    expect(() => parseGeminiDecisionsJson('{"wrong":true}')).toThrow(/Invalid Gemini decisions schema/);
-  });
-
-  it("recovers valid settings safely with Zod sanitization", () => {
+  it("recovers valid settings safely with Zod sanitization and strips legacy cut/focusSource fields", () => {
     const recovered = sanitizeSettings({
       geminiApiKey: "AIza_TEST",
       geminiModel: "gemini-2.5-flash",
-      customPresets: [{ broken: true }],
+      customPresets: [
+        { broken: true },
+        {
+          id: "custom-legacy",
+          name: "Legacy Preset",
+          isBuiltIn: false,
+          cut: { mode: "ai", language: "bn" },
+          text: { style: "clean-rise", fontPostScript: "BanglaMN-Bold", fontSize: 80, colorHex: "#F4AD00", positionMode: "BC", lineGap: 1.2, wordSpacingPx: 18 },
+          camera: { zoomScalePct: 140, transitionSec: 0.35, autoTrackMode: "red-pen", defaultEase: "smooth", focusSource: "pad" },
+        },
+      ],
     });
     expect(recovered.geminiApiKey).toBe("AIza_TEST");
     expect(recovered.geminiModel).toBe("gemini-3.5-transcribe");
-    expect(recovered.customPresets).toEqual([]);
+    expect(recovered.customPresets).toHaveLength(1);
+    expect(recovered.customPresets[0].id).toBe("custom-legacy");
+    expect("cut" in recovered.customPresets[0]).toBe(false);
+    expect("focusSource" in recovered.customPresets[0].camera).toBe(false);
   });
 
   it("splits phrase tokens across word, chunk, card, and pipe modes & sanitizes BanglaMN tofu glyphs", () => {
@@ -863,117 +881,23 @@ describe("7. Ghost-clip regression: chronological TrackItems sorting, Importer G
     expect(normalized[0].startSec - inSec).toBeLessThanOrEqual(0.05);
   });
 
-  it("parses Gemini 429 retryDelay and builds automatic fallback chain without falling back on auth errors", () => {
+  it("parses Gemini 429 retryDelay, extracts clean API error messages, and distinguishes auth-fatal errors", () => {
     expect(parseRetryDelayMs('{"details":[{"retryDelay":"34s"}]}')).toBe(34000);
     expect(parseRetryDelayMs("Quota exceeded. Please retry in 12.5s.")).toBe(12500);
     expect(parseRetryDelayMs("Unknown error")).toBeNull();
 
-    const chain = buildFallbackModelChain("gemini-4-hydrogen");
-    expect(chain[0]).toBe("gemini-4-hydrogen");
-    expect(chain).toContain("gemini-3.6-flash");
-    expect(chain).toContain("gemini-3.5-flash-lite");
-    expect(new Set(chain).size).toBe(chain.length);
+    expect(isAuthFatalError("Gemini HTTP 401: API_KEY_INVALID")).toBe(true);
+    expect(isAuthFatalError("Gemini HTTP 403: Permission denied")).toBe(true);
+    expect(isAuthFatalError("Gemini HTTP 429: RESOURCE_EXHAUSTED")).toBe(false);
 
-    expect(
-      shouldFallbackModelError("Gemini HTTP 429: Quota exceeded for metric generate_content_free_tier_requests, limit: 5")
-    ).toBe(true);
-    expect(shouldFallbackModelError("Gemini HTTP 503: This model is currently experiencing high demand")).toBe(true);
-    expect(shouldFallbackModelError("Gemini HTTP 404: This model is no longer available")).toBe(true);
-    expect(shouldFallbackModelError("Gemini HTTP 401: API_KEY_INVALID")).toBe(false);
-    expect(shouldFallbackModelError("Gemini HTTP 403: Permission denied")).toBe(false);
-  });
-
-  it("parses complex Phase 1 JSON payloads containing semicolons and Bangla text in ExtendScript ES3 (JSON=undefined)", () => {
-    const jsxSrc = fs.readFileSync(path.resolve(__dirname, "..", "cep", "jsx", "hostscript.jsx"), "utf8");
-    const razored: string[] = [];
-    const clipObjs = [
-      { start: { seconds: 0 }, end: { seconds: 2.0 }, name: "orig1" },
-      { start: { seconds: 2.0 }, end: { seconds: 4.0 }, name: "orig2" },
-    ];
-    const mockSeq = {
-      sequenceID: "seq-test-1",
-      videoTracks: {
-        numTracks: 1,
-        0: { clips: { numItems: 2, 0: clipObjs[0], 1: clipObjs[1] } },
-      },
-      audioTracks: { numTracks: 0 },
-      setPlayerPosition: () => {},
-    };
-    const sandbox: Record<string, any> = {
-      JSON: undefined,
-      $: { os: "Macintosh" },
-      app: {
-        project: {
-          sequences: { numSequences: 1, 0: mockSeq },
-          activeSequence: mockSeq,
-          openSequence: () => {},
-          save: () => {},
-        },
-        enableQE: () => {},
-      },
-      qe: {
-        project: {
-          getActiveSequence: () => ({
-            guid: "{seq-test-1}",
-            getVideoTrackAt: () => ({
-              razor: (tc: string) => razored.push(tc),
-            }),
-          }),
-        },
-      },
-    };
-    vm.runInNewContext(jsxSrc, sandbox);
-
-    const trickyPlan = {
-      sequenceId: "seq-test-1",
-      fps: 30,
-      fpsExact: 30,
-      isDropFrame: false,
-      razor_frames: [90, 45],
-      clips: [
-        {
-          start_frame: 0,
-          end_frame: 60,
-          clip_label: "REMOVE [BAD TAKE] (2.00s)",
-          reason: "Speaker stumbled; repeated cleanly; কম্পিউটার \"quote\" \\ test",
-        },
-        {
-          start_frame: 60,
-          end_frame: 120,
-          clip_label: "KEEP - C01_S002",
-          reason: "Clean take; moved forward\nnext line",
-        },
-      ],
-    };
-
-    const rawRes = sandbox.$._Kahamatic.applyPhase1RazorAndNames(JSON.stringify(trickyPlan));
-    expect(rawRes).not.toMatch(/^ERROR:/);
-    const parsed = JSON.parse(rawRes);
-    expect(parsed.ok).toBe(true);
-    expect(razored).toEqual(["00:00:03:00", "00:00:01:15"]);
-    expect(clipObjs[0].name).toBe("REMOVE [BAD TAKE] (2.00s)");
-    expect(clipObjs[1].name).toBe("KEEP - C01_S002");
+    const formatted = formatGeminiErrorDetail(
+      'Gemini HTTP 429: { "error": { "code": 429, "message": "You exceeded your current quota, limit: 0 for gemini-3.5-transcribe." } }'
+    );
+    expect(formatted).toBe("You exceeded your current quota, limit: 0 for gemini-3.5-transcribe.");
   });
 });
 
 describe("8. Auto Subtitle / Transcript generation, SRT export, re-chunking & single-track Kinetic Subtitle injection", () => {
-  it("parses Gemini transcript JSON cues and routes non-JSON TTS/Transcribe models safely to Flash", () => {
-    const parsed = parseGeminiTranscriptJson(
-      '```json\n{"cues":[{"start_sec":0.2,"end_sec":2.1,"text":"কম্পিউটার পারফরম্যান্স"},{"start_sec":2.1,"end_sec":2.1,"text":"empty"},{"start_sec":2.5,"end_sec":4.0,"text":"  চারটি   বিষয়ের উপর  "}]}\n```'
-    );
-    expect(parsed).toEqual([
-      { start_sec: 0.2, end_sec: 2.1, text: "কম্পিউটার পারফরম্যান্স" },
-      { start_sec: 2.5, end_sec: 4.0, text: "চারটি বিষয়ের উপর" },
-    ]);
-    expect(() => parseGeminiTranscriptJson('{"bad":1}')).toThrow(/Invalid Gemini transcript schema/);
-
-    const ttsChain = buildFallbackModelChain("gemini-3.8-flash-tts");
-    expect(ttsChain[0]).toBe("gemini-3.6-flash");
-    expect(ttsChain).not.toContain("gemini-3.8-flash-tts");
-    const sttChain = buildFallbackModelChain("gemini-3.5-transcribe");
-    expect(sttChain[0]).toBe("gemini-3.6-flash");
-  });
-
   it("snaps cues to vDSP voiced spans, removes overlaps, re-chunks cleanly, and formats valid SRT/TXT", () => {
     const snapped = snapChunkCuesToVoicedSpans({
       rawCues: [
@@ -1306,50 +1230,6 @@ describe("9. Gemini 3.5 Transcribe native word timestamps, Undo/Redo snapshot hi
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
-  });
-
-  it("removes all or selected AE.ADBE Text clips on V2+ cleanly without touching V1 footage", () => {
-    const doc = readFixtureDoc();
-    injectKineticTextPhrase(doc, {
-      sequenceId: SEQ_UID,
-      frameWidth: 1920,
-      frameHeight: 1080,
-      frameTicks: FRAME_TICKS_30,
-      style: "clean-rise",
-      fontPostScript: "BanglaMN-Bold",
-      defaultFontSize: 68,
-      defaultColorHex: "#F4AD00",
-      words: [
-        { word: "প্রথম", startSec: 1.0, endSec: 2.0, posX: 0.4, posY: 0.85, widthPx: 140, heightPx: 68 },
-        { word: "দ্বিতীয়", startSec: 2.0, endSec: 3.0, posX: 0.4, posY: 0.85, widthPx: 150, heightPx: 68 },
-        { word: "তৃতীয়", startSec: 3.0, endSec: 4.0, posX: 0.4, posY: 0.85, widthPx: 140, heightPx: 68 },
-      ],
-    });
-
-    const { videoTrackGroup } = doc.findSequenceGroups(SEQ_UID);
-    const v1Before = doc.getTrackItemIntervals(doc.getVideoTracks(videoTrackGroup)[0].trackEl).length;
-
-    // 1. Remove only the middle selected text clip (2.0s..3.0s on V2)
-    const selRemoved = removeExistingTextClips(doc, {
-      sequenceId: SEQ_UID,
-      targetClips: [
-        {
-          trackNum: 2,
-          startTicks: (60n * FRAME_TICKS_30).toString(),
-          endTicks: (90n * FRAME_TICKS_30).toString(),
-        },
-      ],
-    });
-    expect(selRemoved.removedCount).toBe(1);
-    expect(doc.getTrackItemIntervals(doc.getVideoTracks(videoTrackGroup)[1].trackEl)).toHaveLength(2);
-    expect(() => doc.validateIntegrity()).not.toThrow();
-
-    // 2. Clear all remaining text clips on V2+ -> V1 must remain 100% intact!
-    const allRemoved = removeExistingTextClips(doc, { sequenceId: SEQ_UID });
-    expect(allRemoved.removedCount).toBe(2);
-    expect(doc.getTrackItemIntervals(doc.getVideoTracks(videoTrackGroup)[1].trackEl)).toHaveLength(0);
-    expect(doc.getTrackItemIntervals(doc.getVideoTracks(videoTrackGroup)[0].trackEl)).toHaveLength(v1Before);
-    expect(() => doc.validateIntegrity()).not.toThrow();
   });
 });
 

@@ -51,7 +51,6 @@
       applySize: boolean;
       applyColor: boolean;
     }) => Promise<void>;
-    onClearTimelineText: (scope: "all" | "selected") => Promise<void>;
     onSeekToSec: (sec: number) => Promise<void>;
     onExportSubtitles: (format: "srt" | "txt") => void;
     onCopyTranscript: () => void;
@@ -74,7 +73,6 @@
     onCancelTranscribe,
     onInjectSubtitles,
     onRestyleTimelineText,
-    onClearTimelineText,
     onSeekToSec,
     onExportSubtitles,
     onCopyTranscript,
@@ -85,7 +83,6 @@
   let restyleFont = $state(true);
   let restyleSize = $state(true);
   let restyleColor = $state(true);
-  let confirmClearAll = $state(false);
 
   const DEFAULT_FONTS: FontOption[] = [
     { postScript: "BanglaMN-Bold", displayName: "Bangla MN Bold", isBangla: true },
@@ -104,11 +101,12 @@
 
   const WORD_CAPS = [2, 3, 4, 6] as const;
 
-  const STYLES: Array<{ id: KineticStyle; title: string }> = [
+  const STYLES: Array<{ id: KineticStyle; title: string; badge?: string }> = [
+    { id: "static", title: "Static", badge: "No FX" },
     { id: "clean-rise", title: "Clean Rise" },
     { id: "pop-bounce", title: "Pop Bounce" },
-    { id: "kinetic-stack", title: "Kinetic Stack" },
     { id: "slide-whip", title: "Slide Whip" },
+    { id: "kinetic-stack", title: "Kinetic Stack" },
   ];
 
   const GRID_CELLS: Exclude<GridPosition, "auto">[] = ["TL", "TC", "TR", "ML", "MC", "MR", "BL", "BC", "BR"];
@@ -177,7 +175,13 @@
   }
 
   function handleFixAllTofu() {
-    onChangeCues(cues.map((c) => ({ ...c, text: sanitizeBanglaMnTofu(c.text).text })));
+    onChangeCues(
+      cues.map((c) => ({
+        ...c,
+        text: sanitizeBanglaMnTofu(c.text).text,
+        words: c.words?.map((w) => ({ ...w, word: sanitizeBanglaMnTofu(w.word).text })),
+      }))
+    );
   }
 
   function handleRechunkExisting() {
@@ -494,13 +498,18 @@
                 type="button"
                 disabled={busy}
                 onclick={() => update({ style: st.id })}
-                class={`rounded border px-2 py-1.5 text-left text-[10px] font-medium transition ${
+                class={`flex items-center justify-between rounded border px-2 py-1.5 text-left text-[10px] font-medium transition ${
+                  st.id === "static" ? "col-span-2" : ""
+                } ${
                   subtitleConfig.style === st.id
                     ? "border-amber-500/70 bg-[#27241e] text-zinc-100"
                     : "border-[#2c2c32] bg-[#161619] text-zinc-400 hover:border-[#3b3b43] hover:text-zinc-200"
                 }`}
               >
-                {st.title}
+                <span>{st.title}</span>
+                {#if st.badge}
+                  <span class="font-mono text-[9px] text-zinc-500">{st.badge}</span>
+                {/if}
               </button>
             {/each}
           </div>
@@ -620,7 +629,7 @@
     {/if}
   </section>
 
-  <!-- Collapsible: Edit / Remove Applied Subtitles -->
+  <!-- Collapsible: Batch Restyle Applied Subtitles / Text -->
   <section class="px-3 py-2">
     <button
       type="button"
@@ -633,119 +642,68 @@
         {:else}
           <ChevronRight class="h-3.5 w-3.5 text-zinc-500" />
         {/if}
-        <span>Applied Timeline Text</span>
+        <span>Restyle Applied Text</span>
       </span>
-      <span class="text-[10px] text-zinc-500">Restyle · Clear</span>
+      <span class="text-[10px] text-zinc-500">Font · Size · Color</span>
     </button>
 
     {#if showAppliedTools}
-      <div class="mt-2.5 space-y-2.5">
-        <!-- Restyle -->
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span class="text-[10px] text-zinc-500">Update Properties</span>
-            <div class="flex gap-1">
-              {#each [
-                { key: "font", label: "Font", active: restyleFont, toggle: () => (restyleFont = !restyleFont) },
-                { key: "size", label: "Size", active: restyleSize, toggle: () => (restyleSize = !restyleSize) },
-                { key: "color", label: "Color", active: restyleColor, toggle: () => (restyleColor = !restyleColor) },
-              ] as prop (prop.key)}
-                <button
-                  type="button"
-                  disabled={busy}
-                  onclick={prop.toggle}
-                  class={`rounded px-1.5 py-0.5 text-[9px] font-medium transition ${
-                    prop.active
-                      ? "bg-[#2e2e35] text-zinc-100"
-                      : "bg-[#141416] text-zinc-600"
-                  }`}
-                >
-                  {prop.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              disabled={busy || (!restyleFont && !restyleSize && !restyleColor)}
-              onclick={() =>
-                onRestyleTimelineText({
-                  scope: "selected",
-                  applyFont: restyleFont,
-                  applySize: restyleSize,
-                  applyColor: restyleColor,
-                })
-              }
-              class="rounded border border-[#303036] bg-[#242428] py-1.5 text-[10px] font-medium text-zinc-200 hover:bg-[#2d2d33] disabled:opacity-35"
-            >
-              Restyle Selected
-            </button>
-            <button
-              type="button"
-              disabled={busy || (!restyleFont && !restyleSize && !restyleColor)}
-              onclick={() =>
-                onRestyleTimelineText({
-                  scope: "all",
-                  applyFont: restyleFont,
-                  applySize: restyleSize,
-                  applyColor: restyleColor,
-                })
-              }
-              class="rounded border border-[#303036] bg-[#242428] py-1.5 text-[10px] font-medium text-zinc-200 hover:bg-[#2d2d33] disabled:opacity-35"
-            >
-              Restyle All V2+
-            </button>
+      <div class="mt-2.5 space-y-1.5">
+        <div class="flex items-center justify-between">
+          <span class="text-[10px] text-zinc-500">Update Properties</span>
+          <div class="flex gap-1">
+            {#each [
+              { key: "font", label: "Font", active: restyleFont, toggle: () => (restyleFont = !restyleFont) },
+              { key: "size", label: "Size", active: restyleSize, toggle: () => (restyleSize = !restyleSize) },
+              { key: "color", label: "Color", active: restyleColor, toggle: () => (restyleColor = !restyleColor) },
+            ] as prop (prop.key)}
+              <button
+                type="button"
+                disabled={busy}
+                onclick={prop.toggle}
+                class={`rounded px-1.5 py-0.5 text-[9px] font-medium transition ${
+                  prop.active
+                    ? "bg-[#2e2e35] text-zinc-100"
+                    : "bg-[#141416] text-zinc-600"
+                }`}
+              >
+                {prop.label}
+              </button>
+            {/each}
           </div>
         </div>
 
-        <!-- Remove -->
-        <div class="border-t border-[#26262b] pt-2">
-          {#if confirmClearAll}
-            <div class="flex items-center justify-between gap-2 rounded bg-[#291b1c] px-2 py-1.5 text-[10px]">
-              <span class="text-red-200">Remove all V2+ text?</span>
-              <div class="flex gap-1">
-                <button
-                  type="button"
-                  onclick={() => (confirmClearAll = false)}
-                  class="rounded bg-[#2b2b31] px-2 py-0.5 text-zinc-200 hover:bg-[#36363e]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !ctx}
-                  onclick={async () => {
-                    confirmClearAll = false;
-                    await onClearTimelineText("all");
-                  }}
-                  class="rounded bg-red-600 px-2 py-0.5 font-semibold text-white hover:bg-red-500"
-                >
-                  Remove
-                </button>
-              </div>
-            </div>
-          {:else}
-            <div class="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                disabled={busy || !ctx}
-                onclick={() => onClearTimelineText("selected")}
-                class="rounded border border-[#2f2f35] bg-[#18181b] py-1.5 text-[10px] text-zinc-400 hover:bg-[#25252a] hover:text-zinc-200 disabled:opacity-35"
-              >
-                Remove Selected
-              </button>
-              <button
-                type="button"
-                disabled={busy || !ctx}
-                onclick={() => (confirmClearAll = true)}
-                class="rounded border border-[#3a2426] bg-[#1e1516] py-1.5 text-[10px] text-red-300/90 hover:bg-[#2b1a1c] disabled:opacity-35"
-              >
-                Clear All V2+
-              </button>
-            </div>
-          {/if}
+        <div class="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            disabled={busy || (!restyleFont && !restyleSize && !restyleColor)}
+            onclick={() =>
+              onRestyleTimelineText({
+                scope: "selected",
+                applyFont: restyleFont,
+                applySize: restyleSize,
+                applyColor: restyleColor,
+              })
+            }
+            class="rounded border border-[#303036] bg-[#242428] py-1.5 text-[10px] font-medium text-zinc-200 hover:bg-[#2d2d33] disabled:opacity-35"
+          >
+            Restyle Selected
+          </button>
+          <button
+            type="button"
+            disabled={busy || (!restyleFont && !restyleSize && !restyleColor)}
+            onclick={() =>
+              onRestyleTimelineText({
+                scope: "all",
+                applyFont: restyleFont,
+                applySize: restyleSize,
+                applyColor: restyleColor,
+              })
+            }
+            class="rounded border border-[#303036] bg-[#242428] py-1.5 text-[10px] font-medium text-zinc-200 hover:bg-[#2d2d33] disabled:opacity-35"
+          >
+            Restyle All V2+
+          </button>
         </div>
       </div>
     {/if}

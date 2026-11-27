@@ -59,7 +59,6 @@
     formatSubtitlesAsPlainText,
     runApplyFlowEasingWorkflow,
     runAutoCameraWorkflow,
-    runClearTimelineTextWorkflow,
     runGenerateSubtitlesWorkflow,
     runInjectKineticSubtitlesWorkflow,
     runInsertKineticTextWorkflow,
@@ -71,7 +70,7 @@
     runZoomedPanWorkflow,
   } from "./lib/workflows";
 
-  type TabId = "subtitles" | "text" | "camera" | "flow";
+  type TabId = "flow" | "camera" | "text" | "subtitles";
 
   const initialSettings = loadSettings();
   const appVersion = getInstalledVersion();
@@ -90,7 +89,7 @@
   let workingPreset = $state<PresetProfile>(structuredClone(resolveActivePreset(initialSettings)));
   let ctx = $state<ProjectContext | null>(null);
   let historyStatus = $state<ProjectHistoryStatus>(EMPTY_HISTORY);
-  let activeTab = $state<TabId>("subtitles");
+  let activeTab = $state<TabId>("flow");
   let subtitleCues = $state<SubtitleCue[]>([]);
   let showBackup = $state(false);
   let showSettings = $state(false);
@@ -120,13 +119,11 @@
     const base = resolveActivePreset(settings);
     return (
       JSON.stringify({
-        cut: workingPreset.cut,
         text: workingPreset.text,
         camera: workingPreset.camera,
         subtitle: workingPreset.subtitle ?? DEFAULT_SUBTITLE_CONFIG,
       }) !==
       JSON.stringify({
-        cut: base.cut,
         text: base.text,
         camera: base.camera,
         subtitle: base.subtitle ?? DEFAULT_SUBTITLE_CONFIG,
@@ -404,21 +401,6 @@
     });
   }
 
-  async function onClearTimelineText(scope: "all" | "selected") {
-    await withWorkflowLock(
-      scope === "selected" ? "Removing selected text..." : "Clearing V2+ text clips...",
-      async () => {
-        if (!ctx) throw new Error("No active Premiere sequence open.");
-        const res = await runClearTimelineTextWorkflow({
-          ctx,
-          scope,
-          onProgress: updateProgress,
-        });
-        pushLog(`Removed ${res.removedCount} clip(s) on V${res.tracksTouched.join(", V")}.`);
-      }
-    );
-  }
-
   async function onGenerateSubtitles() {
     await withWorkflowLock("Transcribing audio...", async () => {
       if (!ctx) throw new Error("No active Premiere sequence open.");
@@ -522,7 +504,10 @@
         textConfig: workingPreset.text,
         onProgress: updateProgress,
       });
-      pushLog(`Inserted ${res.wordsInserted} layer(s) on V${res.tracksUsed.join(", V")}.`);
+      const durNote = res.usedPlayheadFallback
+        ? ` (${res.durationSec.toFixed(1).replace(/\.0$/, "")}s at playhead)`
+        : "";
+      pushLog(`Inserted ${res.wordsInserted} layer(s) on V${res.tracksUsed.join(", V")}${durNote}.`);
     });
   }
 
@@ -898,10 +883,10 @@
     <!-- Clean 4-Tab Bar -->
     <nav class="grid shrink-0 grid-cols-4 border-b border-[#2c2c30] bg-[#18181a] text-[11px]">
       {#each [
-        { id: "subtitles", label: "Subtitles" },
-        { id: "text", label: "Text" },
-        { id: "camera", label: "Camera" },
         { id: "flow", label: "Flow" },
+        { id: "camera", label: "Camera" },
+        { id: "text", label: "Text" },
+        { id: "subtitles", label: "Subtitles" },
       ] as tab (tab.id)}
         <button
           type="button"
@@ -919,7 +904,39 @@
 
     <!-- Active Workspace -->
     <main class="min-h-0 flex-1 overflow-y-auto">
-      {#if activeTab === "subtitles"}
+      {#if activeTab === "flow"}
+        <FlowTab
+          {ctx}
+          {busy}
+          onScanKeyframes={onScanFlowKeyframes}
+          onApplyEase={onApplyFlowEase}
+        />
+      {:else if activeTab === "camera"}
+        <CameraTab
+          {ctx}
+          cameraConfig={workingPreset.camera}
+          {busy}
+          onChangeConfig={(next) => (workingPreset = { ...workingPreset, camera: next })}
+          onCaptureFrame={onCaptureCameraFrame}
+          {onSetAnchorPoint}
+          {onRunManualZoom}
+          {onRunZoomedPan}
+          {onRunAutoCamera}
+          onResetClip={onResetClipCamera}
+          onLog={pushLog}
+        />
+      {:else if activeTab === "text"}
+        <TextTab
+          {ctx}
+          textConfig={workingPreset.text}
+          {fonts}
+          {loadingFonts}
+          {busy}
+          onChangeConfig={(next) => (workingPreset = { ...workingPreset, text: next })}
+          onLoadFonts={handleLoadFonts}
+          {onInsertText}
+        />
+      {:else}
         <SubtitlesTab
           {ctx}
           subtitleConfig={activeSubtitleConfig}
@@ -937,42 +954,9 @@
           onCancelTranscribe={onCancelActiveTask}
           {onInjectSubtitles}
           {onRestyleTimelineText}
-          {onClearTimelineText}
           {onSeekToSec}
           {onExportSubtitles}
           {onCopyTranscript}
-        />
-      {:else if activeTab === "text"}
-        <TextTab
-          {ctx}
-          textConfig={workingPreset.text}
-          {fonts}
-          {loadingFonts}
-          {busy}
-          onChangeConfig={(next) => (workingPreset = { ...workingPreset, text: next })}
-          onLoadFonts={handleLoadFonts}
-          {onInsertText}
-        />
-      {:else if activeTab === "camera"}
-        <CameraTab
-          {ctx}
-          cameraConfig={workingPreset.camera}
-          {busy}
-          onChangeConfig={(next) => (workingPreset = { ...workingPreset, camera: next })}
-          onCaptureFrame={onCaptureCameraFrame}
-          {onSetAnchorPoint}
-          {onRunManualZoom}
-          {onRunZoomedPan}
-          {onRunAutoCamera}
-          onResetClip={onResetClipCamera}
-          onLog={pushLog}
-        />
-      {:else}
-        <FlowTab
-          {ctx}
-          {busy}
-          onScanKeyframes={onScanFlowKeyframes}
-          onApplyEase={onApplyFlowEase}
         />
       {/if}
     </main>

@@ -1,9 +1,7 @@
 import { callHostFn, createAbortError, isAbortError, nodeRequire, spawnHelper } from "./cep-node";
 import {
-  classifyAudioPackWithGemini,
   GEMINI_TRANSCRIBE_MODEL,
   transcribeAudioChunkWithGemini,
-  type GeminiSegmentDecision,
 } from "./gemini";
 import {
   commitRedoTransition,
@@ -17,13 +15,11 @@ import {
 } from "./history";
 import {
   applyEasingToClipKeyframes,
-  colorizePhase1Clips,
   injectCameraMoves,
   injectKineticTextPhrase,
   injectZoomedPanMove,
   loadPrprojFromBuffer,
   PrprojDocument,
-  removeExistingTextClips,
   resetClipCamera,
   restyleExistingTextClips,
   savePrprojAtomic,
@@ -38,14 +34,10 @@ import type {
   CameraPanStop,
   CameraPresetConfig,
   CameraSegmentSpec,
-  CutPresetConfig,
   ExtractTranscriptChunksResult,
   FlowCurveSpec,
   FlowEaseScope,
   KahamaticSettings,
-  Phase1AnalyzeResult,
-  Phase1CutPlan,
-  Phase1CutPlanItem,
   ProjectContext,
   ProjectHistoryStatus,
   SelectedClipsKeyframesResult,
@@ -339,6 +331,75 @@ export async function runRedoWorkflow(params: {
   }
 }
 
+export const DEFAULT_PLAYHEAD_TEXT_DURATION_SEC = 4;
+
+export function resolveTextTimeRange(
+  ctx: Pick<ProjectContext, "inSec" | "outSec" | "inTicks" | "outTicks" | "playheadSec" | "playheadTicks" | "frameTicks" | "fps" | "fpsExact">,
+  defaultDurationSec = DEFAULT_PLAYHEAD_TEXT_DURATION_SEC
+): {
+  startSec: number;
+  endSec: number;
+  startTicks: string;
+  endTicks: string;
+  durationSec: number;
+  usedPlayheadFallback: boolean;
+} {
+  const frameTicksBig = BigInt(ctx.frameTicks || String(TICKS_PER_SEC / 30n));
+  const safeFrameTicks = frameTicksBig > 0n ? frameTicksBig : TICKS_PER_SEC / 30n;
+  const ticksPerSecNum = Number(TICKS_PER_SEC);
+
+  const snapTicks = (rawTicks: bigint): bigint => {
+    const nonNeg = rawTicks < 0n ? 0n : rawTicks;
+    const rem = nonNeg % safeFrameTicks;
+    if (rem === 0n) return nonNeg;
+    return rem * 2n >= safeFrameTicks ? nonNeg + (safeFrameTicks - rem) : nonNeg - rem;
+  };
+
+  if (ctx.inSec !== null && ctx.outSec !== null && ctx.outSec > ctx.inSec) {
+    const stTicks =
+      ctx.inTicks && /^\d+$/.test(ctx.inTicks)
+        ? snapTicks(BigInt(ctx.inTicks))
+        : secToFrameTicks(ctx.inSec, safeFrameTicks);
+    let enTicks =
+      ctx.outTicks && /^\d+$/.test(ctx.outTicks)
+        ? snapTicks(BigInt(ctx.outTicks))
+        : secToFrameTicks(ctx.outSec, safeFrameTicks);
+    if (enTicks <= stTicks) enTicks = stTicks + safeFrameTicks;
+    const startSec = Number(stTicks) / ticksPerSecNum;
+    const endSec = Number(enTicks) / ticksPerSecNum;
+    return {
+      startSec,
+      endSec,
+      startTicks: stTicks.toString(),
+      endTicks: enTicks.toString(),
+      durationSec: endSec - startSec,
+      usedPlayheadFallback: false,
+    };
+  }
+
+  const durClamped = Math.max(
+    0.5,
+    Math.min(30, Number.isFinite(defaultDurationSec) ? defaultDurationSec : DEFAULT_PLAYHEAD_TEXT_DURATION_SEC)
+  );
+  const startTicks =
+    ctx.playheadTicks && /^\d+$/.test(ctx.playheadTicks)
+      ? snapTicks(BigInt(ctx.playheadTicks))
+      : secToFrameTicks(Math.max(0, ctx.playheadSec || 0), safeFrameTicks);
+  const exactFps = ctx.fpsExact && ctx.fpsExact > 0 ? ctx.fpsExact : ctx.fps || 30;
+  const durFrames = BigInt(Math.max(1, Math.round(durClamped * exactFps)));
+  const endTicks = startTicks + durFrames * safeFrameTicks;
+  const startSec = Number(startTicks) / ticksPerSecNum;
+  const endSec = Number(endTicks) / ticksPerSecNum;
+  return {
+    startSec,
+    endSec,
+    startTicks: startTicks.toString(),
+    endTicks: endTicks.toString(),
+    durationSec: endSec - startSec,
+    usedPlayheadFallback: true,
+  };
+}
+
 export function normalizeAlignedWordsToIo(params: {
   words: AlignedWordBox[];
   inSec: number;
@@ -346,8 +407,9 @@ export function normalizeAlignedWordsToIo(params: {
   frameTicks: bigint;
   inTicks?: string | null;
   outTicks?: string | null;
+  pinFirstToStart?: boolean;
 }): AlignedWordBox[] {
-  const { words, inSec, outSec, frameTicks, inTicks, outTicks } = params;
+  const { words, inSec, outSec, frameTicks, inTicks, outTicks, pinFirstToStart } = params;
   if (words.length === 0) return [];
   const safeFrameTicks = frameTicks > 0n ? frameTicks : TICKS_PER_SEC / 30n;
   const ticksPerSecNum = Number(TICKS_PER_SEC);
@@ -383,9 +445,13 @@ export function normalizeAlignedWordsToIo(params: {
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     let stTicks = secToFrameTicks(w.startSec, safeFrameTicks);
-    if (stTicks < ioStartTicks) stTicks = ioStartTicks;
-    if (i === 0 && stTicks > maxFirstStartTicks) {
-      stTicks = maxFirstStartTicks;
+    if (i === 0 && pinFirstToStart) {
+      stTicks = ioStartTicks;
+    } else {
+      if (stTicks < ioStartTicks) stTicks = ioStartTicks;
+      if (i === 0 && stTicks > maxFirstStartTicks) {
+        stTicks = maxFirstStartTicks;
+      }
     }
     if (i > 0) {
       const minNext =
@@ -404,309 +470,19 @@ export function normalizeAlignedWordsToIo(params: {
   return out;
 }
 
-export function buildCutPlanFromAnalysis(
-  sequenceId: string,
-  analysis: Phase1AnalyzeResult,
-  decisions: Map<string, GeminiSegmentDecision>,
-  isDropFrame = false,
-  fpsExact?: number
-): Phase1CutPlan {
-  const fps = analysis.fps;
-  const effFps = fpsExact && fpsExact > 0 ? fpsExact : fps;
-  const totalFrames = analysis.sequenceTotalFrames;
-
-  const intervals: Array<{
-    startFrame: number;
-    endFrame: number;
-    category: "KEEP" | "SILENCE" | "BAD_TAKE";
-    tag: string;
-    reason?: string;
-  }> = [];
-
-  for (const sil of analysis.silences) {
-    if (sil.tl_end_frame > sil.tl_start_frame) {
-      intervals.push({
-        startFrame: sil.tl_start_frame,
-        endFrame: sil.tl_end_frame,
-        category: "SILENCE",
-        tag: "SILENCE",
-      });
-    }
-  }
-
-  for (const seg of analysis.segments) {
-    const sf = Math.max(0, Math.round(seg.tl_start * effFps));
-    const ef = Math.min(totalFrames, Math.round(seg.tl_end * effFps));
-    if (ef <= sf) continue;
-
-    const dec = decisions.get(seg.seg_id);
-    if (!dec || dec.decision === "KEEP") {
-      intervals.push({
-        startFrame: sf,
-        endFrame: ef,
-        category: "KEEP",
-        tag: seg.seg_id,
-      });
-    } else if (dec.decision === "BAD_TAKE") {
-      intervals.push({
-        startFrame: sf,
-        endFrame: ef,
-        category: "BAD_TAKE",
-        tag: "BAD TAKE",
-        reason: dec.reason,
-      });
-    } else if (dec.decision === "SPLIT") {
-      const micro = seg.micros.find((m) => m.micro_idx === dec.split_micro_idx) ?? seg.micros[0];
-      const splitFrame = micro ? Math.round(micro.tl_t * effFps) : -1;
-      if (splitFrame > sf + 3 && splitFrame < ef - 3) {
-        intervals.push({
-          startFrame: sf,
-          endFrame: splitFrame,
-          category: "BAD_TAKE",
-          tag: "BAD TAKE",
-          reason: dec.reason || "split false start",
-        });
-        intervals.push({
-          startFrame: splitFrame,
-          endFrame: ef,
-          category: "KEEP",
-          tag: seg.seg_id,
-        });
-      } else {
-        intervals.push({
-          startFrame: sf,
-          endFrame: ef,
-          category: "BAD_TAKE",
-          tag: "BAD TAKE",
-          reason: dec.reason,
-        });
-      }
-    }
-  }
-
-  intervals.sort((a, b) => a.startFrame - b.startFrame || a.endFrame - b.endFrame);
-  const fullClips: Phase1CutPlanItem[] = [];
-  let cursor = 0;
-
-  for (const iv of intervals) {
-    const st = Math.max(cursor, iv.startFrame);
-    const en = Math.min(totalFrames, iv.endFrame);
-    if (en <= st) continue;
-    if (st > cursor) {
-      fullClips.push({
-        seq_clip_idx: fullClips.length,
-        start_frame: cursor,
-        end_frame: st,
-        category: "KEEP",
-        clip_label: `KEEP - SEG_${fullClips.length + 1}`,
-      });
-    }
-    const label =
-      iv.category === "KEEP"
-        ? `KEEP - ${iv.tag}`
-        : `REMOVE [${iv.tag}] (${((en - st) / effFps).toFixed(2)}s)`;
-    fullClips.push({
-      seq_clip_idx: fullClips.length,
-      start_frame: st,
-      end_frame: en,
-      category: iv.category,
-      clip_label: label,
-      reason: iv.reason,
-    });
-    cursor = en;
-  }
-
-  if (cursor < totalFrames) {
-    fullClips.push({
-      seq_clip_idx: fullClips.length,
-      start_frame: cursor,
-      end_frame: totalFrames,
-      category: "KEEP",
-      clip_label: `KEEP - END`,
-    });
-  }
-
-  const merged: Phase1CutPlanItem[] = [];
-  for (const item of fullClips) {
-    const prev = merged[merged.length - 1];
-    if (prev && prev.category === "KEEP" && item.category === "KEEP" && prev.end_frame === item.start_frame) {
-      prev.end_frame = item.end_frame;
-    } else {
-      merged.push({ ...item, seq_clip_idx: merged.length });
-    }
-  }
-
-  const razorSet = new Set<number>();
-  for (const c of merged) {
-    if (c.start_frame > 0 && c.start_frame < totalFrames) razorSet.add(c.start_frame);
-  }
-  const razor_frames = Array.from(razorSet).sort((a, b) => b - a);
-
-  return {
-    sequenceId,
-    fps,
-    fpsExact: effFps,
-    isDropFrame,
-    razor_frames,
-    clips: merged,
-  };
-}
-
-export async function runPhase1CutWorkflow(params: {
-  ctx: ProjectContext;
-  cutConfig: CutPresetConfig;
-  settings: KahamaticSettings;
-  onProgress: (pct: number, msg: string) => void;
-}): Promise<{ razorCount: number; silenceCount: number; badTakeCount: number }> {
-  const { ctx, cutConfig, settings, onProgress } = params;
-  if (ctx.v1Clips.length === 0) {
-    throw new Error("Active sequence V1 track has no video clips.");
-  }
-  if (cutConfig.mode === "ai" && !settings.geminiApiKey.trim()) {
-    throw new Error(
-      "Gemini API Key is required for AI Bad-Take detection. Add it in Settings or switch to Silence Only mode."
-    );
-  }
-
-  const fs = nodeRequire<typeof import("node:fs")>("fs");
-  const os = nodeRequire<typeof import("node:os")>("os");
-  const path = nodeRequire<typeof import("node:path")>("path");
-  const tmpWorkDir = path.join(os.tmpdir(), `kahamatic_p1_${Date.now()}`);
-  fs.mkdirSync(tmpWorkDir, { recursive: true });
-
-  const exactFps = ctx.fpsExact || ctx.fps;
-
-  try {
-    onProgress(12, "Extracting audio waveforms via Apple Silicon vDSP engine...");
-    const analysis = await spawnHelper<Phase1AnalyzeResult>(
-      "analyze-phase1",
-      {
-        clips: ctx.v1Clips,
-        fps: ctx.fps,
-        fpsExact: exactFps,
-        thresholdDb: cutConfig.thresholdDb,
-        minPauseSec: cutConfig.minPauseSec,
-        padSec: cutConfig.padSec,
-        packAudio: cutConfig.mode === "ai",
-        tempDir: tmpWorkDir,
-      },
-      { onProgress: (line) => onProgress(25, line), timeoutMs: 300000 }
-    );
-
-    const decisionMap = new Map<string, GeminiSegmentDecision>();
-    const failedPacks: string[] = [];
-    let activeGeminiModel = settings.geminiModel;
-    if (cutConfig.mode === "ai" && analysis.packs.length > 0) {
-      onProgress(40, `Analyzing ${analysis.packs.length} audio pack(s) with Gemini AI (${activeGeminiModel})...`);
-      // Sequential execution avoids Free-Tier RPM bursts and lets model failover stick for all subsequent packs
-      for (let i = 0; i < analysis.packs.length; i++) {
-        const pack = analysis.packs[i];
-        const basePct = 40 + Math.round((i / analysis.packs.length) * 35);
-        try {
-          const decisions = await classifyAudioPackWithGemini({
-            apiKey: settings.geminiApiKey,
-            model: activeGeminiModel,
-            m4aPath: pack.m4a_path,
-            segments: pack.segments,
-            languageHint: cutConfig.language,
-            onStatus: (statusLine) => onProgress(basePct, `Pack ${i + 1}/${analysis.packs.length}: ${statusLine}`),
-            onModelSwitch: (nextModel) => {
-              activeGeminiModel = nextModel;
-            },
-          });
-          for (const d of decisions) decisionMap.set(d.seg_id, d);
-        } catch (err: any) {
-          const msg = String(err?.message || err);
-          if (msg.includes("HTTP 401") || msg.includes("HTTP 403") || msg.includes("API_KEY_INVALID")) {
-            throw err;
-          }
-          failedPacks.push(`pack_${pack.pack_idx}: ${msg}`);
-        }
-        onProgress(
-          40 + Math.round(((i + 1) / analysis.packs.length) * 35),
-          `Gemini (${activeGeminiModel}) analyzed ${i + 1}/${analysis.packs.length} pack(s)...`
-        );
-      }
-      if (failedPacks.length > 0 && decisionMap.size === 0) {
-        throw new Error(`Gemini AI classification failed on all packs (${failedPacks[0]})`);
-      }
-    }
-
-    onProgress(78, "Building non-destructive cut plan...");
-    const plan = buildCutPlanFromAnalysis(ctx.sequenceId, analysis, decisionMap, Boolean(ctx.isDropFrame), exactFps);
-    const silenceCount = plan.clips.filter((c) => c.category === "SILENCE").length;
-    const badTakeCount = plan.clips.filter((c) => c.category === "BAD_TAKE").length;
-
-    onProgress(85, `Placing ${plan.razor_frames.length} razor cuts in Premiere Pro...`);
-    const hostPlanPayload = {
-      sequenceId: plan.sequenceId,
-      fps: plan.fps,
-      fpsExact: plan.fpsExact,
-      isDropFrame: plan.isDropFrame,
-      razor_frames: plan.razor_frames,
-      clips: plan.clips.map((c) => ({
-        start_frame: c.start_frame,
-        end_frame: c.end_frame,
-        clip_label: c.clip_label,
-      })),
-    };
-    await callHostFn("applyPhase1RazorAndNames", JSON.stringify(hostPlanPayload));
-
-    if (cutConfig.colorizeClips && plan.clips.length > 0) {
-      onProgress(93, "Color-coding KEEP / SILENCE / BAD TAKE clips on timeline...");
-      const updatedCtx = await callHostFn<ProjectContext>("getProjectContext");
-      const fpsForAlign = updatedCtx.fpsExact || updatedCtx.fps;
-      const alignedItems = updatedCtx.v1Clips.map((c, idx) => {
-        const cMidFrame = ((c.startSec + c.endSec) / 2) * fpsForAlign;
-        const matched =
-          plan.clips.find((p) => cMidFrame >= p.start_frame && cMidFrame <= p.end_frame) ||
-          plan.clips.find((p) => Math.abs(p.start_frame - Math.round(c.startSec * fpsForAlign)) <= 1) ||
-          plan.clips[idx];
-        return {
-          seq_clip_idx: idx,
-          start_frame: Math.round(c.startSec * fpsForAlign),
-          end_frame: Math.round(c.endSec * fpsForAlign),
-          category: matched?.category || "KEEP",
-          clip_label: matched?.clip_label || c.name,
-        } satisfies Phase1CutPlanItem;
-      });
-      await applyXmlEditAndHotSwap(
-        updatedCtx,
-        (doc) => colorizePhase1Clips(doc, updatedCtx.sequenceId, alignedItems),
-        "0"
-      );
-    }
-
-    const warnNote = failedPacks.length > 0 ? ` (${failedPacks.length} pack fallback to KEEP)` : "";
-    onProgress(100, `Phase 1 cuts applied${warnNote}!`);
-    return {
-      razorCount: plan.razor_frames.length,
-      silenceCount,
-      badTakeCount,
-    };
-  } finally {
-    try {
-      fs.rmSync(tmpWorkDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  }
-}
-
 export async function runInsertKineticTextWorkflow(params: {
   ctx: ProjectContext;
   phraseText: string;
   textConfig: TextPresetConfig;
   onProgress: (pct: number, msg: string) => void;
-}): Promise<{ wordsInserted: number; tracksUsed: number[] }> {
+}): Promise<{ wordsInserted: number; tracksUsed: number[]; usedPlayheadFallback: boolean; durationSec: number }> {
   const { ctx, phraseText, textConfig, onProgress } = params;
   const words = splitPhraseTokens(phraseText, textConfig.chunkMode ?? "word");
   if (words.length === 0) {
     throw new Error("Enter at least 1 keyword or phrase in the text box.");
   }
-  if (ctx.inSec === null || ctx.outSec === null || ctx.outSec <= ctx.inSec) {
-    throw new Error("Set valid In (I) and Out (O) points on the Premiere timeline first.");
-  }
+
+  const range = resolveTextTimeRange(ctx, textConfig.defaultDurationSec ?? DEFAULT_PLAYHEAD_TEXT_DURATION_SEC);
 
   const fs = nodeRequire<typeof import("node:fs")>("fs");
   const os = nodeRequire<typeof import("node:os")>("os");
@@ -714,12 +490,14 @@ export async function runInsertKineticTextWorkflow(params: {
 
   let framePngPath: string | null = null;
   try {
-    if (textConfig.positionMode === "auto" && ctx.inTicks && ctx.outTicks) {
+    if (textConfig.positionMode === "auto") {
       onProgress(20, "Capturing frame for collision-free placement...");
       try {
-        const midTicks = ((BigInt(ctx.inTicks) + BigInt(ctx.outTicks)) / 2n).toString();
+        const sampleTicks = range.usedPlayheadFallback
+          ? range.startTicks
+          : ((BigInt(range.startTicks) + BigInt(range.endTicks)) / 2n).toString();
         const base = path.join(os.tmpdir(), `kahamatic_frame_${Date.now()}`);
-        const exported = await callHostFn<string>("exportFrameAtTicks", midTicks, base, ctx.sequenceId);
+        const exported = await callHostFn<string>("exportFrameAtTicks", sampleTicks, base, ctx.sequenceId);
         if (exported && fs.existsSync(exported)) {
           framePngPath = exported;
         }
@@ -734,8 +512,8 @@ export async function runInsertKineticTextWorkflow(params: {
     onProgress(50, `Aligning ${words.length} text token(s) & computing ${textConfig.style} layout...`);
     const aligned = await spawnHelper<{ words: AlignedWordBox[]; usedPosMode: string }>("align-io-words", {
       clips: ctx.v1Clips,
-      inSec: ctx.inSec,
-      outSec: ctx.outSec,
+      inSec: range.startSec,
+      outSec: range.endSec,
       fps: ctx.fps,
       fpsExact: exactFps,
       words,
@@ -753,14 +531,15 @@ export async function runInsertKineticTextWorkflow(params: {
 
     const normalizedWords = normalizeAlignedWordsToIo({
       words: aligned.words,
-      inSec: ctx.inSec,
-      outSec: ctx.outSec,
+      inSec: range.startSec,
+      outSec: range.endSec,
       frameTicks: frameTicksBig,
-      inTicks: ctx.inTicks,
-      outTicks: ctx.outTicks,
+      inTicks: range.startTicks,
+      outTicks: range.endTicks,
+      pinFirstToStart: range.usedPlayheadFallback,
     });
 
-    onProgress(78, "Injecting animated graphic tracks & reloading sequence...");
+    onProgress(78, "Injecting text graphic tracks & reloading sequence...");
     const labelPreview = phraseText.trim().replace(/\s+/g, " ").slice(0, 26);
     const result = await applyXmlEditAndHotSwap(
       ctx,
@@ -776,12 +555,18 @@ export async function runInsertKineticTextWorkflow(params: {
           defaultColorHex: textConfig.colorHex,
           words: normalizedWords,
         }),
-      ctx.inTicks || ctx.playheadTicks,
+      range.startTicks,
       `Insert Text ("${labelPreview}")`
     );
 
-    onProgress(100, `Inserted ${result.insertedCount} animated token(s) on V${result.tracksUsed.join(",V")}.`);
-    return { wordsInserted: result.insertedCount, tracksUsed: result.tracksUsed };
+    const spanLabel = range.usedPlayheadFallback ? ` (${range.durationSec.toFixed(1).replace(/\.0$/, "")}s at playhead)` : "";
+    onProgress(100, `Inserted ${result.insertedCount} layer(s) on V${result.tracksUsed.join(",V")}${spanLabel}.`);
+    return {
+      wordsInserted: result.insertedCount,
+      tracksUsed: result.tracksUsed,
+      usedPlayheadFallback: range.usedPlayheadFallback,
+      durationSec: range.durationSec,
+    };
   } finally {
     if (framePngPath) {
       try {
@@ -1110,7 +895,7 @@ export async function runZoomedPanWorkflow(params: {
 
 export async function runResetClipCameraWorkflow(ctx: ProjectContext): Promise<boolean> {
   const ph = ctx.playheadSec;
-  const clip = ctx.v1Clips.find((c) => ph >= c.startSec && ph < c.endSec);
+  const clip = ctx.v1Clips.find((c) => ph >= c.startSec - 0.005 && ph <= c.endSec + 0.005);
   if (!clip) {
     throw new Error("Move the playhead onto a V1 clip to reset its camera keyframes.");
   }
@@ -1698,45 +1483,5 @@ export async function runRestyleTimelineTextWorkflow(params: {
   );
 
   onProgress(100, `Updated style on ${res.updatedCount} text graphic(s).`);
-  return res;
-}
-
-export async function runClearTimelineTextWorkflow(params: {
-  ctx: ProjectContext;
-  scope: "all" | "selected";
-  onProgress: (pct: number, msg: string) => void;
-}): Promise<{ removedCount: number; tracksTouched: number[] }> {
-  const { ctx, scope, onProgress } = params;
-  let targetClips: RestyleClipTarget[] | undefined;
-  if (scope === "selected") {
-    onProgress(20, "Reading selected text graphic clip(s) on timeline...");
-    const selected = await callHostFn<RestyleClipTarget[]>("getSelectedVideoClips", ctx.sequenceId);
-    if (!Array.isArray(selected) || selected.length === 0) {
-      throw new Error("Select 1 or more text/subtitle clips on V2+ in Premiere Pro first, or choose Clear All.");
-    }
-    targetClips = selected;
-  }
-
-  onProgress(60, scope === "selected" ? "Removing selected text clip(s) from timeline..." : "Removing all subtitle/text graphics from V2+...");
-  const res = await applyXmlEditAndHotSwap(
-    ctx,
-    (doc) => {
-      const out = removeExistingTextClips(doc, {
-        sequenceId: ctx.sequenceId,
-        targetClips,
-      });
-      if (out.removedCount === 0) {
-        throw new Error("No text/subtitle graphic clips were found on V2+ to remove.");
-      }
-      return out;
-    },
-    undefined,
-    scope === "selected" ? "Remove Selected Text Clips" : "Clear All Subtitles / Text"
-  );
-
-  onProgress(
-    100,
-    `Removed ${res.removedCount} text graphic(s) from V${res.tracksTouched.join(",V")}. (Click Undo to restore)`
-  );
   return res;
 }

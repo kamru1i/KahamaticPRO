@@ -772,11 +772,13 @@
         {#if subMode === "manual"}
           <button
             type="button"
-            disabled={busy || !canApplyManualZoom}
+            disabled={busy || !hasValidIo || !canApplyManualZoom}
             title={
-              canApplyManualZoom
-                ? "Apply zoom across In/Out toward Anchor Point"
-                : `Increase scale above ${formatScale(clipBaseScale)} to zoom`
+              !hasValidIo
+                ? "Mark In (I) & Out (O) on timeline first"
+                : canApplyManualZoom
+                  ? "Apply zoom across In/Out toward Anchor Point"
+                  : `Increase scale above ${formatScale(clipBaseScale)} to zoom`
             }
             onclick={() =>
               onRunManualZoom(
@@ -793,11 +795,13 @@
           >
             {busy
               ? "Applying..."
-              : !canApplyManualZoom
-                ? `Scale > ${formatScale(clipBaseScale)} to Zoom`
-                : sortedPanStops.length > 0
-                  ? `Apply Zoom + ${sortedPanStops.length} Pan`
-                  : `Apply Zoom (${formatScale(manualZoomScalePct)})`}
+              : !hasValidIo
+                ? "Mark I / O to Zoom"
+                : !canApplyManualZoom
+                  ? `Scale > ${formatScale(clipBaseScale)} to Zoom`
+                  : sortedPanStops.length > 0
+                    ? `Apply Zoom + ${sortedPanStops.length} Pan`
+                    : `Apply Zoom (${formatScale(manualZoomScalePct)})`}
           </button>
         {:else}
           <button

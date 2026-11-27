@@ -44,11 +44,12 @@
     { postScript: "Arial-BoldMT", displayName: "Arial Bold", isBangla: false },
   ];
 
-  const STYLES: Array<{ id: KineticStyle; title: string }> = [
+  const STYLES: Array<{ id: KineticStyle; title: string; badge?: string }> = [
+    { id: "static", title: "Static", badge: "No FX" },
     { id: "clean-rise", title: "Clean Rise" },
     { id: "pop-bounce", title: "Pop Bounce" },
-    { id: "kinetic-stack", title: "Kinetic Stack" },
     { id: "slide-whip", title: "Slide Whip" },
+    { id: "kinetic-stack", title: "Kinetic Stack" },
   ];
 
   const CHUNK_MODES: Array<{ id: TextChunkMode; label: string }> = [
@@ -75,6 +76,10 @@
   });
 
   let activeChunkMode = $derived<TextChunkMode>(textConfig.chunkMode ?? "word");
+  let defaultDurationSec = $derived(textConfig.defaultDurationSec ?? 4);
+  let defaultDurLabel = $derived(
+    Number.isInteger(defaultDurationSec) ? `${defaultDurationSec}s` : `${defaultDurationSec.toFixed(1)}s`
+  );
   let tokenCount = $derived(splitPhraseTokens(phraseText, activeChunkMode).length);
   let tofuIssues = $derived(
     textConfig.fontPostScript === "BanglaMN-Bold" ? detectBanglaMnTofu(phraseText) : []
@@ -88,7 +93,7 @@
   }
 
   function handlePhraseKeydown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !busy && phraseText.trim()) {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !busy && ctx && phraseText.trim()) {
       e.preventDefault();
       onInsertText(phraseText);
     }
@@ -161,20 +166,25 @@
       {/if}
     </div>
 
-    <!-- 4 Styles -->
+    <!-- Styles (Static + 4 Kinetic Animations) -->
     <div class="grid grid-cols-2 gap-1">
       {#each STYLES as st (st.id)}
         <button
           type="button"
           disabled={busy}
           onclick={() => update({ style: st.id })}
-          class={`rounded border px-2 py-1.5 text-left text-[10px] font-medium transition ${
+          class={`flex items-center justify-between rounded border px-2 py-1.5 text-left text-[10px] font-medium transition ${
+            st.id === "static" ? "col-span-2" : ""
+          } ${
             textConfig.style === st.id
               ? "border-amber-500/70 bg-[#27241e] text-zinc-100"
               : "border-[#2c2c32] bg-[#161619] text-zinc-400 hover:border-[#3b3b43] hover:text-zinc-200"
           }`}
         >
-          {st.title}
+          <span>{st.title}</span>
+          {#if st.badge}
+            <span class="font-mono text-[9px] text-zinc-500">{st.badge}</span>
+          {/if}
         </button>
       {/each}
     </div>
@@ -246,12 +256,20 @@
 
     <button
       type="button"
-      disabled={busy || !phraseText.trim() || !hasValidIo}
-      title={!hasValidIo ? "Mark In (I) & Out (O) on timeline first" : "Insert animated text (Cmd+Enter)"}
+      disabled={busy || !ctx || !phraseText.trim()}
+      title={
+        hasValidIo
+          ? "Insert text across marked In/Out (Cmd+Enter)"
+          : `No I/O marked — inserts ${defaultDurLabel} starting at current Playhead (Cmd+Enter)`
+      }
       onclick={() => onInsertText(phraseText)}
       class="w-full rounded bg-amber-500 py-2 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-35"
     >
-      {busy ? "Inserting..." : !hasValidIo ? "Mark I / O to Insert" : "Insert Text"}
+      {busy
+        ? "Inserting..."
+        : hasValidIo
+          ? "Insert Text (I/O)"
+          : `Insert at Playhead (${defaultDurLabel})`}
     </button>
   </section>
 
@@ -271,7 +289,7 @@
         <span>Placement &amp; Spacing</span>
       </span>
       <span class="font-mono text-[10px] text-zinc-500">
-        {textConfig.positionMode.toUpperCase()} · {textConfig.lineGap}x
+        {textConfig.positionMode.toUpperCase()} · {defaultDurLabel}
       </span>
     </button>
 
@@ -307,6 +325,32 @@
           >
             {textConfig.positionMode === "auto" ? "Auto Empty-Space: On" : "Auto Empty-Space"}
           </button>
+
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-zinc-500">Playhead Dur</span>
+            <div class="flex items-center gap-0.5">
+              <input
+                type="number"
+                min="0.5"
+                max="30"
+                step="0.5"
+                disabled={busy}
+                value={defaultDurationSec}
+                oninput={(e) => {
+                  const v = Number((e.currentTarget as HTMLInputElement).value);
+                  if (Number.isFinite(v) && v >= 0.5 && v <= 30) update({ defaultDurationSec: v });
+                }}
+                onchange={(e) => {
+                  const el = e.currentTarget as HTMLInputElement;
+                  const v = Math.max(0.5, Math.min(30, Number(el.value) || 4));
+                  el.value = String(v);
+                  update({ defaultDurationSec: v });
+                }}
+                class="h-5 w-12 rounded border border-[#303036] bg-[#141416] px-1 text-right font-mono text-zinc-200"
+              />
+              <span class="font-mono text-[9px] text-zinc-500">s</span>
+            </div>
+          </div>
 
           <div class="flex items-center justify-between gap-1">
             <span class="text-zinc-500">Line Gap</span>

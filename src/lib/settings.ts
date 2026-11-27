@@ -22,15 +22,6 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
     id: "bullet-crash-course",
     name: "Bullet Crash Course (16:9)",
     isBuiltIn: true,
-    cut: {
-      mode: "ai",
-      language: "bn",
-      pacing: "natural",
-      thresholdDb: -38,
-      minPauseSec: 0.42,
-      padSec: 0.08,
-      colorizeClips: true,
-    },
     text: {
       style: "clean-rise",
       chunkMode: "word",
@@ -46,7 +37,6 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
       transitionSec: 0.433,
       autoTrackMode: "red-pen",
       defaultEase: "smooth",
-      focusSource: "anchor",
     },
     subtitle: {
       ...DEFAULT_SUBTITLE_CONFIG,
@@ -56,15 +46,6 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
     id: "reels-shorts-kinetic",
     name: "Reels / Shorts Kinetic (9:16)",
     isBuiltIn: true,
-    cut: {
-      mode: "ai",
-      language: "auto",
-      pacing: "tight",
-      thresholdDb: -35,
-      minPauseSec: 0.25,
-      padSec: 0.05,
-      colorizeClips: true,
-    },
     text: {
       style: "pop-bounce",
       chunkMode: "word",
@@ -80,7 +61,6 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
       transitionSec: 0.3,
       autoTrackMode: "motion",
       defaultEase: "snappy",
-      focusSource: "anchor",
     },
     subtitle: {
       ...DEFAULT_SUBTITLE_CONFIG,
@@ -98,15 +78,6 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
     id: "talking-head-clean",
     name: "Talking Head Clean (YouTube)",
     isBuiltIn: true,
-    cut: {
-      mode: "silence",
-      language: "auto",
-      pacing: "natural",
-      thresholdDb: -38,
-      minPauseSec: 0.45,
-      padSec: 0.09,
-      colorizeClips: true,
-    },
     text: {
       style: "slide-whip",
       chunkMode: "chunk",
@@ -122,7 +93,6 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
       transitionSec: 0.4,
       autoTrackMode: "motion",
       defaultEase: "smooth",
-      focusSource: "anchor",
     },
     subtitle: {
       ...DEFAULT_SUBTITLE_CONFIG,
@@ -139,19 +109,10 @@ export const BUILT_IN_PRESETS: PresetProfile[] = [
   },
 ];
 
-export const CutPresetSchema = z.object({
-  mode: z.enum(["ai", "silence"]).catch("ai"),
-  language: z.enum(["bn", "en", "auto"]).catch("bn"),
-  pacing: z.enum(["natural", "tight", "custom"]).catch("natural"),
-  thresholdDb: z.number().finite().min(-60).max(-10).catch(-38),
-  minPauseSec: z.number().finite().min(0.1).max(2.0).catch(0.42),
-  padSec: z.number().finite().min(0).max(0.5).catch(0.08),
-  colorizeClips: z.boolean().catch(true),
-});
-
 export const TextPresetSchema = z.object({
-  style: z.enum(["clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"]).catch("clean-rise"),
+  style: z.enum(["static", "clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"]).catch("clean-rise"),
   chunkMode: z.enum(["word", "chunk", "card"]).optional(),
+  defaultDurationSec: z.number().finite().min(0.5).max(30).optional(),
   fontPostScript: z.string().min(1).catch("BanglaMN-Bold"),
   fontSize: z.number().finite().min(12).max(240).catch(80),
   colorHex: z
@@ -168,7 +129,6 @@ export const CameraPresetSchema = z.object({
   transitionSec: z.number().finite().min(0.1).max(2.0).catch(0.433),
   autoTrackMode: z.enum(["red-pen", "motion"]).catch("red-pen"),
   defaultEase: z.enum(["smooth", "snappy"]).catch("smooth"),
-  focusSource: z.enum(["anchor", "pad"]).optional(),
 });
 
 export const SubtitlePresetSchema = z.object({
@@ -176,7 +136,7 @@ export const SubtitlePresetSchema = z.object({
   scope: z.enum(["full", "io"]).catch("full"),
   maxWordsPerCue: z.number().int().min(1).max(10).catch(4),
   displayMode: z.enum(["cue", "word"]).catch("cue"),
-  style: z.enum(["clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"]).catch("clean-rise"),
+  style: z.enum(["static", "clean-rise", "pop-bounce", "kinetic-stack", "slide-whip"]).catch("clean-rise"),
   fontPostScript: z.string().min(1).catch("BanglaMN-Bold"),
   fontSize: z.number().finite().min(16).max(220).catch(68),
   colorHex: z
@@ -196,7 +156,6 @@ export const PresetProfileSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   isBuiltIn: z.boolean().catch(false),
-  cut: CutPresetSchema.catch(BUILT_IN_PRESETS[0].cut),
   text: TextPresetSchema.catch(BUILT_IN_PRESETS[0].text),
   camera: CameraPresetSchema.catch(BUILT_IN_PRESETS[0].camera),
   subtitle: SubtitlePresetSchema.catch(DEFAULT_SUBTITLE_CONFIG),

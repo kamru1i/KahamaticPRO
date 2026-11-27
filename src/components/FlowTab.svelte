@@ -146,6 +146,7 @@
   }
 
   onDestroy(() => {
+    stopHandleDrag();
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -175,12 +176,12 @@
     triggerPreviewOnce();
   }
 
-  function updateHandleFromPointer(e: PointerEvent) {
+  function updateHandleFromClient(clientX: number, clientY: number) {
     if (!svgEl || !draggingHandle) return;
     const rect = svgEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * SVG_W;
-    const svgY = ((e.clientY - rect.top) / rect.height) * SVG_H;
+    const svgX = ((clientX - rect.left) / rect.width) * SVG_W;
+    const svgY = ((clientY - rect.top) / rect.height) * SVG_H;
     const nx = Math.max(0.01, Math.min(0.99, (svgX - PAD_X) / INNER_W));
     const ny = Math.max(-0.5, Math.min(1.5, 1 - (svgY - PAD_Y) / INNER_H));
 
@@ -200,6 +201,40 @@
       customX2 = Number(nx.toFixed(2));
       customY2 = Number(ny.toFixed(2));
     }
+  }
+
+  function onWindowMouseMove(e: MouseEvent) {
+    if (!draggingHandle) return;
+    if (e.buttons === 0) {
+      stopHandleDrag();
+      return;
+    }
+    e.preventDefault();
+    updateHandleFromClient(e.clientX, e.clientY);
+  }
+
+  function onWindowMouseUp(e: MouseEvent) {
+    if (!draggingHandle) return;
+    updateHandleFromClient(e.clientX, e.clientY);
+    stopHandleDrag();
+    triggerPreviewOnce();
+  }
+
+  function stopHandleDrag() {
+    draggingHandle = null;
+    window.removeEventListener("mousemove", onWindowMouseMove, true);
+    window.removeEventListener("mouseup", onWindowMouseUp, true);
+    window.removeEventListener("blur", stopHandleDrag);
+  }
+
+  function startHandleDrag(handle: "p1" | "p2", e: MouseEvent) {
+    if (busy || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    draggingHandle = handle;
+    window.addEventListener("mousemove", onWindowMouseMove, true);
+    window.addEventListener("mouseup", onWindowMouseUp, true);
+    window.addEventListener("blur", stopHandleDrag);
   }
 
   async function handleScanClips() {
@@ -269,15 +304,7 @@
         role="application"
         aria-label="Cubic-bezier easing curve editor"
         viewBox={`0 0 ${SVG_W} ${SVG_H}`}
-        class="h-[144px] w-full select-none touch-none"
-        onpointermove={(e) => draggingHandle && updateHandleFromPointer(e)}
-        onpointerup={() => {
-          if (draggingHandle) {
-            draggingHandle = null;
-            triggerPreviewOnce();
-          }
-        }}
-        onpointercancel={() => (draggingHandle = null)}
+        class={`h-[144px] w-full select-none ${draggingHandle ? "cursor-grabbing" : ""}`}
       >
         <rect
           x={PAD_X}
@@ -341,7 +368,7 @@
           <circle
             cx={mapX(activeCurve.x1)}
             cy={mapY(activeCurve.y1)}
-            r="5.5"
+            r={draggingHandle === "p1" ? "7" : "6"}
             fill="#e4e4e7"
             stroke="#121214"
             stroke-width="1.8"
@@ -350,16 +377,12 @@
             aria-label="Handle P1"
             aria-valuenow={Math.round(activeCurve.x1 * 100)}
             class="cursor-grab active:cursor-grabbing"
-            onpointerdown={(e) => {
-              e.stopPropagation();
-              draggingHandle = "p1";
-              svgEl?.setPointerCapture(e.pointerId);
-            }}
+            onmousedown={(e) => startHandleDrag("p1", e)}
           />
           <circle
             cx={mapX(activeCurve.x2)}
             cy={mapY(activeCurve.y2)}
-            r="5.5"
+            r={draggingHandle === "p2" ? "7" : "6"}
             fill="#f59e0b"
             stroke="#121214"
             stroke-width="1.8"
@@ -368,11 +391,7 @@
             aria-label="Handle P2"
             aria-valuenow={Math.round(activeCurve.x2 * 100)}
             class="cursor-grab active:cursor-grabbing"
-            onpointerdown={(e) => {
-              e.stopPropagation();
-              draggingHandle = "p2";
-              svgEl?.setPointerCapture(e.pointerId);
-            }}
+            onmousedown={(e) => startHandleDrag("p2", e)}
           />
         {/if}
       </svg>
