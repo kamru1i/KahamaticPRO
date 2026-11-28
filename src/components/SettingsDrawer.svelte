@@ -198,7 +198,7 @@
       id="gh-repo-input"
       type="text"
       bind:value={githubRepo}
-      placeholder="owner/repo"
+      placeholder="kamru1i/KahamaticPRO"
       class="h-7 w-full rounded border border-[#303036] bg-[#141416] px-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-zinc-500"
     />
 

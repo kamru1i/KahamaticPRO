@@ -2,6 +2,8 @@ import { z } from "zod";
 import { isCepEnvironment, nodeRequire } from "./cep-node";
 import type { KahamaticSettings, PresetProfile, SubtitlePresetConfig } from "./types";
 
+export const DEFAULT_GITHUB_REPO = "kamru1i/KahamaticPRO";
+
 export const DEFAULT_SUBTITLE_CONFIG: SubtitlePresetConfig = {
   language: "bn",
   scope: "full",
@@ -176,7 +178,7 @@ export const PresetProfileSchema = z.object({
 export const SettingsSchema = z.object({
   geminiApiKey: z.string().catch(""),
   geminiModel: z.string().catch("gemini-3.5-transcribe"),
-  githubRepo: z.string().catch(""),
+  githubRepo: z.string().catch(DEFAULT_GITHUB_REPO),
   githubToken: z.string().catch(""),
   activePresetId: z.string().catch(BUILT_IN_PRESETS[0].id),
   customPresets: z.array(PresetProfileSchema).catch([]),
@@ -190,7 +192,7 @@ export function normalizeGeminiModel(_model?: string): string {
 export const DEFAULT_SETTINGS: KahamaticSettings = {
   geminiApiKey: "",
   geminiModel: "gemini-3.5-transcribe",
-  githubRepo: "",
+  githubRepo: DEFAULT_GITHUB_REPO,
   githubToken: "",
   activePresetId: BUILT_IN_PRESETS[0].id,
   customPresets: [],
@@ -220,6 +222,7 @@ export function sanitizeSettings(raw: unknown): KahamaticSettings {
   if (parsed.success) {
     return {
       ...parsed.data,
+      githubRepo: parsed.data.githubRepo.trim() || DEFAULT_GITHUB_REPO,
       geminiModel: normalizeGeminiModel(parsed.data.geminiModel),
     };
   }

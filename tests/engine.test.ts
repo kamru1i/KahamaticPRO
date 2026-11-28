@@ -805,6 +805,7 @@ describe("6. Gemini model migration, Zod settings sanitization, chunking & Bangl
     const recovered = sanitizeSettings({
       geminiApiKey: "AIza_TEST",
       geminiModel: "gemini-2.5-flash",
+      githubRepo: "",
       customPresets: [
         { broken: true },
         {
@@ -819,6 +820,7 @@ describe("6. Gemini model migration, Zod settings sanitization, chunking & Bangl
     });
     expect(recovered.geminiApiKey).toBe("AIza_TEST");
     expect(recovered.geminiModel).toBe("gemini-3.5-transcribe");
+    expect(recovered.githubRepo).toBe("kamru1i/KahamaticPRO");
     expect(recovered.customPresets).toHaveLength(1);
     expect(recovered.customPresets[0].id).toBe("custom-legacy");
     expect("cut" in recovered.customPresets[0]).toBe(false);

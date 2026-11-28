@@ -2,6 +2,8 @@ name: Build & Release KahamaticPRO
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
@@ -32,6 +34,9 @@ jobs:
       - name: Run unit tests
         run: pnpm test
 
+      - name: Run type checks
+        run: pnpm check
+
       - name: Build CEP UI and assemble dist-cep
         run: pnpm build
 
@@ -60,6 +65,8 @@ jobs:
           chmod 755 dist-cep/bin/kahamatic-helper
           xattr -c dist-cep/bin/kahamatic-helper || true
           codesign --force --sign - dist-cep/bin/kahamatic-helper
+          dist-cep/bin/kahamatic-helper list-fonts /tmp/ci_fonts.json
+          rm -f /tmp/ci_fonts.json
 
       - name: Package self-update archive and manifest
         run: |
@@ -74,7 +81,7 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/Adobe-CEP/CEP-Resources/master/ZXPSignCMD/4.1.3/macOS/ZXPSignCmd" -o ./ZXPSignCmd
           chmod 755 ./ZXPSignCmd
           xattr -c ./ZXPSignCmd || true
-          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license || true
+          arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license || true
 
           if [ -n "${CEP_CERT_BASE64}" ] && [ -n "${CEP_CERT_PASSWORD}" ]; then
             echo "${CEP_CERT_BASE64}" | base64 --decode > cert.p12
@@ -86,6 +93,7 @@ jobs:
 
           ./ZXPSignCmd -sign dist-cep release/KahamaticPRO.zxp cert.p12 "$CERT_PASS" -tsa http://timestamp.digicert.com \
             || ./ZXPSignCmd -sign dist-cep release/KahamaticPRO.zxp cert.p12 "$CERT_PASS"
+          ./ZXPSignCmd -verify release/KahamaticPRO.zxp
           rm -f cert.p12 ./ZXPSignCmd
 
       - name: Upload workflow artifacts
