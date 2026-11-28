@@ -2,7 +2,34 @@
   "name": "kahamatic-pro",
   "version": "0.1.0",
   "private": true,
-  "description": "KahamaticPRO — Universal Adobe Premiere Pro CEP Extension with Native Apple Silicon Media Engine & Gemini AI",
+  "license": "MIT",
+  "description": "KahamaticPRO — Open-source Adobe Premiere Pro CEP Extension with After Effects-style keyframe easing, live 2-way camera control, kinetic Bangla & English typography, and Gemini 3.5 AI subtitles powered by a native Apple Silicon Swift engine.",
+  "author": {
+    "name": "Kamrul Islam",
+    "url": "https://kamrulislam.me"
+  },
+  "homepage": "https://github.com/kamru1i/KahamaticPRO#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kamru1i/KahamaticPRO.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kamru1i/KahamaticPRO/issues"
+  },
+  "keywords": [
+    "adobe-premiere-pro",
+    "premiere-pro",
+    "adobe-cep",
+    "video-editing",
+    "motion-graphics",
+    "keyframe-easing",
+    "subtitles",
+    "bangla-subtitles",
+    "gemini",
+    "svelte",
+    "swift",
+    "apple-silicon"
+  ],
   "type": "module",
   "packageManager": "pnpm@12.15.0",
   "scripts": {
